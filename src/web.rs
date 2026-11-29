@@ -19,7 +19,7 @@ use crate::auth::AuthState;
 use crate::bot::Socks5Config;
 use crate::bot_manager::{BotInfo, BotManager};
 use crate::bot_state::{BotCommand, BotDelays, BotState};
-use crate::constants::{GAME_VER, PROTOCOL};
+use crate::constants::{get_game_version, get_protocol};
 use crate::dashboard::{DASHBOARD_MAC, DASHBOARD_WK, get_dashboard_proxied};
 use crate::server_data::{LoginInfo, get_server_data_proxied};
 use crate::events::WsTx;
@@ -216,8 +216,8 @@ async fn spawn_ltoken_bot(
 async fn google_link() -> Result<Json<serde_json::Value>, StatusCode> {
     let result = tokio::task::spawn_blocking(|| {
         let login_info = LoginInfo {
-            protocol: PROTOCOL,
-            game_version: GAME_VER.into(),
+            protocol: get_protocol(),
+            game_version: get_game_version(),
         };
         // The server sometimes answers "Please try login again." on the first try
         // (the bot login loop retries the same way), so retry a few times.

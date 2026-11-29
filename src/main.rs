@@ -1,7 +1,7 @@
 mod astar;
 mod auth;
 mod bot;
-mod constants;
+pub mod constants;
 mod cursor;
 mod inventory;
 pub mod events;
@@ -17,6 +17,7 @@ mod protocol;
 mod proxy_test;
 pub mod save_dat;
 mod server_data;
+pub mod setup;
 mod socks5;
 pub mod world;
 mod web;
@@ -27,6 +28,7 @@ use bot_manager::BotManager;
 
 #[tokio::main]
 async fn main() {
+    setup::init();
     let (ws_tx, _) = tokio::sync::broadcast::channel(256);
     let mgr = Arc::new(Mutex::new(BotManager::new(ws_tx.clone())));
     mgr.lock().unwrap().restore_saved();

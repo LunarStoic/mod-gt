@@ -63,6 +63,7 @@ WORKDIR /app
 
 COPY --from=builder /app/Mori ./Mori
 COPY --from=web-builder /app/dist ./dist
+# Offline fallback; the auto-updater keeps a fresher copy in /app/.cache/items.dat
 COPY items.dat ./items.dat
 
 EXPOSE 3000

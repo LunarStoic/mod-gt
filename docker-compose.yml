@@ -5,6 +5,8 @@ services:
       - "127.0.0.1:3000:3000"
     volumes:
       - mori-data:/app/data
+      - mori-cache:/app/.cache   # auto-updated items.dat + game version, survives container re-creation
 
 volumes:
   mori-data:
+  mori-cache:
