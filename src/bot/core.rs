@@ -2008,18 +2008,26 @@ failing, remove this bot and add it again with Google."
 
     fn on_modify_item_inventory(&mut self, pkt: &GameUpdatePacket) {
         let item_id = pkt.value as u16;
+        // Byte [2] (`jump_count`) = how many to REMOVE, byte [3] (`animation_type`) = how many to ADD.
+        // The add branch used to read byte [2] as well, so every added item was logged as "+0" and never
+        // reached the inventory (pack contents, drops picked up by the server, trades ...).
         if pkt.jump_count != 0 {
             let amount = pkt.jump_count;
             self.inventory.sub_item(item_id, amount);
             self.log_console(format!(
                 "[Bot] ModifyItemInventory item={item_id} -{amount}"
             ));
-        } else {
-            // animation_type != 0
-            let amount = pkt.jump_count;
+        }
+        if pkt.animation_type != 0 {
+            let amount = pkt.animation_type;
             self.inventory.add_item(item_id, amount);
             self.log_console(format!(
                 "[Bot] ModifyItemInventory item={item_id} +{amount}"
+            ));
+        }
+        if pkt.jump_count == 0 && pkt.animation_type == 0 {
+            self.log_console(format!(
+                "[Bot] ModifyItemInventory item={item_id} (no amount in the packet)"
             ));
         }
         self.emit_inventory_update();

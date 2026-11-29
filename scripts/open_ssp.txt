@@ -1,0 +1,887 @@
+-- Opens "Small Seed Pack"s found in a world and drops the seeds at the DEPOT when a seed stack is full.
+-- Works like build_dirt_farm: robust walking (retries), reconnect recovery (never gives up), respawn to the white door
+-- when the way to the depot is blocked, one world snapshot instead of many single requests.
+--
+-- TWO PHASES (test one after the other):
+--   PHASE 1 (ENABLE_DROP = false, the default): enter the world, pick up packs and keep opening them until ONE seed stack
+--     in the backpack reaches DROP_AT (200) (or there are no packs left anywhere), reporting the seeds after every pack.
+--     The bot never goes to the depot and never drops anything. Set STOP_AFTER_PACKS to a number to stop earlier.
+--   PHASE 2 (ENABLE_DROP = true): the full cycle below, including the drop rounds.
+--
+-- ORDER (repeats from step 2 after every drop round):
+--   1. go to TARGET_WORLD (warp) when the bot is not inside yet
+--   1b. look at the seeds in the backpack: when ONE stack holds START_DROP_AT (150) or more, do a drop round FIRST
+--   2. otherwise take a snapshot of the packs lying on the ground, group them per pile (per tile) and walk to the pile
+--      with the FEWEST packs
+--   3. pick up the packs of THAT tile only (no collecting of other nearby items)
+--   4. open the packs from the backpack, one by one, by "clicking" them on the bot itself (place on its own tile).
+--      The bot STAYS on the pile while it opens: whenever the backpack runs low (TOPUP_BELOW) it takes more packs of
+--      that same tile, and only when the tile is empty and the backpack is used up it goes to the next smallest pile.
+--   5. as soon as ONE seed stack has reached DROP_AT (200): drop round
+--   6. drop round (the drop spot is called the DEPOT): collecting is OFF for the whole round, nothing is ever collected,
+--      not even items or seeds that lie on the way. The DEPOT is the area between the signs reading START and END,
+--      read from the world snapshot (there is no fixed depot coordinate any more). Every empty tile in it is a pile; the
+--      bot stands one tile to the right of a pile, faces LEFT and drops every seed stack that holds more than
+--      DROP_OTHERS_OVER (120)
+--   7. a pile holds at most 20 kinds and 200 of one kind: a stack goes first to a pile that already holds that kind
+--      (until it has 200), otherwise to the first pile with fewer than 20 kinds; what does not fit goes to the next pile.
+--      The piles are used IN ORDER, starting next to the START sign; round after round the filled part grows towards the
+--      END sign, while packs keep being opened. When the last pile next to END is full the script stops.
+--   8. BACKPACK FULL (FULL_MARGIN free slots or fewer, or a pack that will not open because it is full): drop ALL seeds
+--      (every seed stack, not just those above 120) into the depot, then go on from step 2. The packs are kept.
+--   If the bot cannot walk to the depot, it respawns (the server puts it on the white door) and walks from there.
+-- Only SEEDS (item name ends with "Seed") are dropped. This script NEVER calls trash(), never drops locks, worn items
+--   or anything wearable, and has no file functions. Single bot only.
+
+-- ===== Settings =====
+local TARGET_WORLD     = "N1586VB1EQU"    -- world to go to first, e.g. "MYWORLD" (nil = the world the bot is in now)
+local PACK_NAME        = "Small Seed Pack"
+local PACK_ID          = nil    -- item id of the pack (nil = look it up by PACK_NAME)
+local OPEN_METHOD      = "self" -- "self" = click the pack on the bot itself (place on its own tile), "use" = activate item
+local START_DROP_AT    = 150    -- before going to a pile: a seed stack this big in the backpack -> drop round first
+local DROP_AT          = 200    -- while opening packs: a seed stack this big starts a drop round
+local DROP_OTHERS_OVER = 120    -- in a drop round every seed stack above this is dropped
+local SIGN_START       = "START"  -- sign text that marks the start of the depot area (case and spaces do not matter)
+local SIGN_END         = "END"    -- sign text that marks its end. Both signs are looked up in the world; the area between
+                                  -- them is the depot. There is no fixed depot coordinate.
+local MAX_KINDS_PER_PILE = 20     -- one pile (tile) holds at most this many different kinds
+local PILE_STACK_MAX   = 200      -- ... and at most this many of one kind
+local USE_RESPAWN      = true   -- respawn to the white door when the way to the depot is blocked
+local COLLECT_RADIUS   = 1.5    -- pickup radius in tiles for objects that lie on the bot's own tile
+local OBJ_Y_BIAS       = 8      -- object tile y = floor((pixel y + OBJ_Y_BIAS) / 32) + OBJ_DY. Items rest about 1 pixel ABOVE the tile edge
+                               -- (measured: bot y 672 = tile 21, pack y 671), so plain rounding down puts them one tile too high.
+local OBJ_DY           = 0      -- extra whole-tile correction, normally 0
+local FULL_MARGIN      = 3      -- the backpack is "full" with this many free slots left or fewer -> drop ALL seeds at the depot
+local MAX_TRIES        = 3      -- pickup attempts per pile before it is skipped
+local TOPUP_BELOW      = 150    -- standing on the pile: take more packs of that tile while the backpack holds fewer than this
+local OPEN_WAIT_MS     = 500    -- pause after opening a pack before the result is read
+local MAX_FAILS        = 4      -- packs in a row that did not open -> stop
+-- TEST PHASE 1: only go to the world, pick up packs and OPEN them. Nothing is dropped and the bot never walks to the
+-- depot. When opening works, set ENABLE_DROP = true (and STOP_AFTER_PACKS = nil) for phase 2.
+local ENABLE_DROP      = true   -- true = full cycle (open -> drop round at the depot -> open again); false = never drop / never go to the depot (only report that a drop round would start)
+local STOP_AFTER_PACKS = nil    -- stop after this many packs (nil = go on until a seed stack reaches DROP_AT or no packs are left)
+local WALK_DELAY_MS    = 100    -- the bot's wait after each walked tile (nil = leave as it is)
+local WALK_RETRIES     = 8      -- attempts for one walk before the failure is reported (2 s apart)
+local MAX_REJOIN       = 10     -- warp attempts in a row before a longer pause (it never gives up)
+local REJOIN_PAUSE_S   = 60     -- that longer pause
+local GUARD_EVERY      = 12     -- full connection check every this many ticks
+local LOCK_IDS         = { 242, 1796, 7188, 11550 }   -- World / Diamond / Blue Gem / Black Gem Lock: never dropped
+
+-- ===== Setup =====
+local bot = getBot()
+if WALK_DELAY_MS then bot.walk_delay = WALK_DELAY_MS end
+bot:setAutoCollect(false)                         -- nothing is picked up unless this script asks for it
+
+local lock = {}
+for _, id in ipairs(LOCK_IDS) do lock[id] = true end
+
+local function itemName(id)
+  local i = getInfo(id)
+  return i and i.name or tostring(id)
+end
+
+-- A seed: the name ends with "Seed". Locks, anything wearable and worn items are never treated as droppable.
+local seedCache = {}
+local function isSeed(id)
+  if lock[id] then return false end
+  local c = seedCache[id]
+  if c == nil then
+    c = false
+    local info = getInfo(id)
+    if info and info.name and info.name:lower():match("seed$") then
+      if (info.clothing_type or 0) == 0 and info.action_type ~= 20 then c = true end
+    end
+    seedCache[id] = c
+  end
+  return c
+end
+
+-- shared state
+local WORLD_NAME = nil            -- set once the bot is in the world
+local lastX, lastY = nil, nil     -- last position seen while online
+local recovering = false
+local recoveries = 0
+local guardTicks = 0
+local guard                       -- assigned below
+local doorX, doorY, doorFound = nil, nil, false   -- the white (main) door
+local dropMode = false            -- true during a drop round: nothing may be collected
+
+local function botTile()
+  local me = getLocal()
+  return math.floor(me.posx / 32), math.floor(me.posy / 32)
+end
+
+-- The tile an object (dropped item) lies on. The pixel position of an object can sit one tile off from the tile the
+-- bot stands on at the same spot; OBJ_DY corrects that (see the settings).
+local function objTile(o)
+  return math.floor(o.x / 32), math.floor((o.y + OBJ_Y_BIAS) / 32) + OBJ_DY
+end
+
+local function onTile(o, tx, ty)
+  local ox, oy = objTile(o)
+  return ox == tx and oy == ty
+end
+
+local function tick()
+  listenEvents(0.02)
+  guard()
+end
+
+-- Walks to (x, y) (blocks until arrival); true if the bot ended up within 1 tile of it. A failed walk or a
+-- reconnect on the way simply repeats the walk.
+local function goTo(x, y)
+  x = math.max(0, math.floor(x))
+  y = math.max(0, math.min(59, math.floor(y)))
+  for try = 1, WALK_RETRIES do
+    if dropMode then bot:setAutoCollect(false) end   -- drop mode: never pick anything up on the way
+    guard(true)
+    local rc = recoveries
+    bot:findPath(x, y)
+    tick()
+    if recoveries == rc then
+      local bx, by = botTile()
+      if math.abs(bx - x) <= 1 and math.abs(by - y) <= 1 then return true end
+      if try < WALK_RETRIES then sleep(2000) end
+    end
+  end
+  return false
+end
+
+-- true when there is a walkable way from the bot to (x, y) (or the bot is there already)
+local function reachable(x, y)
+  local bx, by = botTile()
+  if bx == x and by == y then return true end
+  local ok, path = pcall(function() return bot:getPath(x, y) end)
+  return ok and path ~= nil and #path > 0
+end
+
+-- ===== Reconnect handling (never gives up) =====
+local function online()
+  return bot.status == "in_game" and bot:isInWorld(WORLD_NAME)
+end
+
+local function recover()
+  recovering = true
+  recoveries = recoveries + 1
+  print("Connection lost (status: " .. tostring(bot.status) .. "), waiting for the reconnect...")
+  local offlineS, joinTries = 0, 0
+  while true do
+    if bot.status == "in_game" then
+      if bot:isInWorld(WORLD_NAME) then break end
+      joinTries = joinTries + 1
+      print("Re-entering world " .. WORLD_NAME .. " (try " .. joinTries .. ")")
+      bot:warp(WORLD_NAME)
+      for i = 1, 40 do
+        sleep(500)
+        if bot:isInWorld(WORLD_NAME) then break end
+      end
+      if bot:isInWorld(WORLD_NAME) then break end
+      if joinTries % MAX_REJOIN == 0 then
+        print("Still not in " .. WORLD_NAME .. ", pausing " .. REJOIN_PAUSE_S .. "s before trying again.")
+        sleep(REJOIN_PAUSE_S * 1000)
+      else
+        sleep(5000)
+      end
+    else
+      sleep(2000)
+      offlineS = offlineS + 2
+      if offlineS % 60 == 0 then
+        print("Still offline after " .. offlineS .. "s (status: " .. tostring(bot.status) .. "), still waiting.")
+      end
+    end
+  end
+
+  print("Back in " .. WORLD_NAME .. ".")
+  sleep(1500)                                     -- let the world and inventory finish loading
+  bot:setAutoCollect(false)
+  if WALK_DELAY_MS then bot.walk_delay = WALK_DELAY_MS end
+  if lastX then
+    if goTo(lastX, lastY) then
+      print("Back at the work position " .. lastX .. "," .. lastY .. ", continuing.")
+    else
+      print("Could not walk back to " .. lastX .. "," .. lastY .. ", continuing from here.")
+    end
+  end
+  recovering = false
+end
+
+-- The status is read without a request, so a dropped connection is noticed on every tick; the full check (and the
+-- remembered position) is refreshed every GUARD_EVERY ticks or when force is set.
+guard = function(force)
+  if recovering or not WORLD_NAME then return end
+  if bot.status ~= "in_game" then
+    recover()
+    return
+  end
+  guardTicks = guardTicks + 1
+  if force or guardTicks % GUARD_EVERY == 0 then
+    if online() then
+      lastX, lastY = botTile()
+    else
+      recover()
+    end
+  end
+end
+
+-- ===== STEP 1: make sure the bot is inside the world =====
+local function enterWorld()
+  if not TARGET_WORLD or TARGET_WORLD == "" then
+    while bot.status ~= "in_game" or not bot:isInWorld() do
+      print("Waiting for the bot to be in a world...")
+      sleep(3000)
+    end
+    if not WORLD_NAME then
+      local w = bot:getWorld()
+      WORLD_NAME = w and w.name or nil
+      if not WORLD_NAME or WORLD_NAME == "" or WORLD_NAME == "EXIT" then
+        print("Could not read the world name (set TARGET_WORLD in the settings).")
+        WORLD_NAME = nil
+        return false
+      end
+    end
+    return true
+  end
+  local tries = 0
+  while not (bot.status == "in_game" and bot:isInWorld(TARGET_WORLD)) do
+    if bot.status == "in_game" then
+      tries = tries + 1
+      print("Entering " .. TARGET_WORLD .. " (try " .. tries .. ")")
+      bot:warp(TARGET_WORLD)
+      for i = 1, 40 do
+        sleep(500)
+        if bot.status == "in_game" and bot:isInWorld(TARGET_WORLD) then break end
+      end
+      if not (bot.status == "in_game" and bot:isInWorld(TARGET_WORLD)) then sleep(5000) end
+      if tries >= 20 then
+        print("Could not enter " .. TARGET_WORLD .. " after " .. tries .. " tries.")
+        return false
+      end
+    else
+      sleep(2000)                                 -- still logging in
+    end
+  end
+  sleep(2000)                                     -- let the world and the inventory finish loading
+  WORLD_NAME = TARGET_WORLD
+  return true
+end
+
+-- Show what the game says (a pack that needs a dialog tells you here).
+lastNotice = nil
+addEvent(Event.variantlist, function(vl, net_id)
+  local fn = vl:get(0):getString()
+  if fn == "OnTextOverlay" or fn == "OnConsoleMessage" then
+    lastNotice = vl:get(1):getString()
+  end
+  if vl:get(0):getString() == "OnDialogRequest" then
+    local text = vl:get(1):getString()
+    print("[Dialog] " .. text:sub(1, 240):gsub("\n", " / "))
+  end
+end)
+
+-- ===== The pack =====
+local pack = PACK_ID
+if not pack then
+  local info = getInfo(PACK_NAME)
+  pack = info and info.id or nil
+end
+
+-- ===== Seeds in the backpack =====
+local function seedStacks()
+  local list, units = {}, 0
+  for _, it in ipairs(getInventory():getItems()) do
+    if isSeed(it.id) and not it.isActive then
+      list[#list + 1] = { id = it.id, count = it.count }
+      units = units + it.count
+    end
+  end
+  return list, units
+end
+
+local function hasStackAtLeast(n)
+  for _, s in ipairs((seedStacks())) do
+    if s.count >= n then return true end
+  end
+  return false
+end
+
+local function fullStack() return hasStackAtLeast(DROP_AT) end
+
+-- The backpack counts as full with FULL_MARGIN free slots left or fewer (a new seed kind could not be added any more).
+local function backpackFull()
+  local inv = getInventory()
+  return inv.itemcount >= inv.slotcount - FULL_MARGIN
+end
+
+-- The biggest seed stacks, e.g. "Dirt Seed x37, Rock Seed x12": shown after every opened pack so the result is visible.
+local function stackSummary(limit)
+  local stacks = seedStacks()
+  table.sort(stacks, function(a, b) return a.count > b.count end)
+  local parts = {}
+  for i = 1, math.min(limit or 5, #stacks) do
+    parts[#parts + 1] = itemName(stacks[i].id) .. " x" .. stacks[i].count
+  end
+  return #parts > 0 and table.concat(parts, ", ") or "no seeds"
+end
+
+-- id -> count of every seed stack in the backpack (a snapshot, to see what ONE pack gave)
+local function seedMap()
+  local m = {}
+  for _, s in ipairs((seedStacks())) do m[s.id] = s.count end
+  return m
+end
+
+-- What came out of one pack: "Gem Sign Seed +1, Air Vent Seed +1, ..." (names, so it is not ambiguous)
+local function gainedText(before, after)
+  local parts, total = {}, 0
+  for id, n in pairs(after) do
+    local d = n - (before[id] or 0)
+    if d > 0 then
+      parts[#parts + 1] = { name = itemName(id), d = d, n = n }
+      total = total + d
+    end
+  end
+  table.sort(parts, function(a, b) return a.name < b.name end)
+  local out = {}
+  for _, p in ipairs(parts) do out[#out + 1] = p.name .. " +" .. p.d .. " (now " .. p.n .. ")" end
+  return (#out > 0 and table.concat(out, ", ") or "nothing new"), total
+end
+
+-- ===== Respawn: the server puts the bot on the white door =====
+local function findDoor()
+  local w = bot:getWorld()
+  for y = 0, 59 do
+    for x = 0, (w.x or 100) - 1 do
+      local t = w:getTile(x, y)
+      if t and t.fg == 6 then doorX, doorY, doorFound = x, y, true return end
+    end
+  end
+end
+
+-- Respawns and waits until the bot stands at the white door; false when the position did not change.
+local function respawnToDoor()
+  if not USE_RESPAWN or not doorFound then return false end
+  local bx, by = botTile()
+  if math.abs(bx - doorX) <= 2 and math.abs(by - doorY) <= 1 then return true end   -- already there
+  print("Respawning to the white door " .. doorX .. "," .. doorY)
+  bot:respawn()
+  for i = 1, 25 do                                -- up to ~5 s for the server to move us
+    listenEvents(0.2)
+    guard()
+    bx, by = botTile()
+    if math.abs(bx - doorX) <= 2 and math.abs(by - doorY) <= 1 then return true end
+  end
+  print("Respawn did not bring the bot to the door (bot at " .. bx .. "," .. by .. ").")
+  return false
+end
+
+-- ===== Step 2 + 3: the pile with the fewest packs, pick up what lies on its tile only =====
+local skipped = {}                                -- "x,y" of piles that could not be picked up
+
+-- One snapshot of the world: the packs lying on the ground are grouped per tile (a pile), the pile with the FEWEST packs
+-- is chosen (ties: the nearest one). Returns { x, y, count } or nil when no pile is left.
+local function smallestPile()
+  local me = getLocal()
+  local piles = {}
+  for _, o in ipairs(getObjects()) do
+    if o.id == pack then
+      local tx, ty = objTile(o)
+      local key = tx .. "," .. ty
+      if not skipped[key] then
+        local p = piles[key]
+        if not p then
+          local dx, dy = o.x - me.posx, o.y - me.posy
+          p = { x = tx, y = ty, count = 0, d = dx * dx + dy * dy }
+          piles[key] = p
+        end
+        p.count = p.count + (o.count or 1)
+      end
+    end
+  end
+  -- fewest packs first (ties: nearest); a pile is only usable when the bot can really STAND on its tile: packs that lie
+  -- inside / under a solid block, or on a tile with no walkable way to it, are skipped (they are logged once)
+  local list = {}
+  for _, p in pairs(piles) do list[#list + 1] = p end
+  table.sort(list, function(a, b)
+    if a.count ~= b.count then return a.count < b.count end
+    return a.d < b.d
+  end)
+  local w = bot:getWorld()
+  for _, p in ipairs(list) do
+    local key = p.x .. "," .. p.y
+    local t = w:getTile(p.x, p.y)
+    if t and t.fg ~= 0 then
+      print("Pile at " .. key .. " (" .. p.count .. " pack(s)) lies inside a block (id " .. t.fg .. "), skipping it.")
+      skipped[key] = true
+    elseif not reachable(p.x, p.y) then
+      print("Pile at " .. key .. " (" .. p.count .. " pack(s)) has no walkable way to it, skipping it.")
+      skipped[key] = true
+    else
+      return p
+    end
+  end
+  return nil
+end
+
+-- DROP MODE: while the bot is on its way to / at the depot nothing may be picked up, no matter what lies on the way
+-- (items or seeds). Every pickup of this script goes through collectRequest, which refuses in drop mode.
+local function collectRequest(oid)
+  if dropMode then return false end
+  bot:collectObject(oid, COLLECT_RADIUS)
+  return true
+end
+
+-- Stands EXACTLY on tile (x, y): walks there, and when the path ends one tile short (goTo accepts 1 tile of slack)
+-- the last tile is stepped directly. Returns true only when the bot really is on that tile.
+local function standOn(x, y)
+  for attempt = 1, 3 do
+    goTo(x, y)
+    local bx, by = botTile()
+    if bx == x and by == y then return true end
+    if math.abs(bx - x) + math.abs(by - y) <= 2 then
+      bot:moveTile(x, y)                             -- the last step, straight onto the tile
+      listenEvents(0.3)
+      bx, by = botTile()
+      if bx == x and by == y then return true end
+    end
+    sleep(1000)
+  end
+  return false
+end
+
+-- Walks onto the pile tile and takes its packs. Returns true when the bot stands on the pile tile afterwards.
+local function collectPile(pile)
+  if dropMode then return false end
+  local key = pile.x .. "," .. pile.y
+  if not standOn(pile.x, pile.y) then
+    if respawnToDoor() then standOn(pile.x, pile.y) end   -- the way may be shorter from the door
+    local bx, by = botTile()
+    if bx ~= pile.x or by ~= pile.y then
+      print("Could not stand on the pile at " .. key .. " (bot at " .. bx .. "," .. by .. "), skipping it.")
+      skipped[key] = true
+      return false
+    end
+  end
+  do                                                 -- calibration lines: where the bot and the first pack object really are
+    local me = getLocal()
+    local cbx, cby = botTile()
+    for _, o in ipairs(getObjects()) do
+      if o.id == pack and onTile(o, pile.x, pile.y) then
+        local ox, oy = objTile(o)
+        print("[calib] bot px " .. math.floor(me.posx) .. "," .. math.floor(me.posy) .. " = tile " .. cbx .. "," .. cby
+          .. " | pack object px " .. math.floor(o.x) .. "," .. math.floor(o.y) .. " = tile " .. ox .. "," .. oy
+          .. " (OBJ_DY " .. OBJ_DY .. ")")
+        break
+      end
+    end
+  end
+  local before = getInventory():findItem(pack)
+  for attempt = 1, MAX_TRIES do
+    local bx, by = botTile()
+    local any = false
+    for _, o in ipairs(getObjects()) do
+      if o.id == pack and onTile(o, bx, by) then
+        any = true
+        if not getInventory():canCollect(pack) then
+          print("The backpack cannot hold more of this pack, opening what it has first.")
+          return true                              -- the bot stands on the pile; the rest is taken while opening
+        end
+        collectRequest(o.oid)                      -- only objects that lie on THIS tile are asked for
+        listenEvents(0.3)
+      end
+    end
+    if not any then break end
+  end
+  local bx, by = botTile()
+  if getInventory():canCollect(pack) then            -- the backpack had room but they are still lying there: give up on this pile
+    for _, o in ipairs(getObjects()) do
+      if o.id == pack and onTile(o, bx, by) then skipped[key] = true end
+    end
+  end                                                -- (a full backpack is not a reason: the rest is taken while opening)
+  print("Standing on the pile at " .. key .. ": +" .. (getInventory():findItem(pack) - before) .. " pack(s), "
+    .. getInventory():findItem(pack) .. " in the backpack")
+  return true
+end
+
+-- How many pack objects lie on the tile the bot stands on (for the log).
+local function packsUnderBot()
+  local bx, by = botTile()
+  local n = 0
+  for _, o in ipairs(getObjects()) do
+    if o.id == pack and onTile(o, bx, by) then n = n + (o.count or 1) end
+  end
+  return n, bx, by
+end
+
+-- While the bot stands on the pile and opens packs, the backpack empties; this takes more packs from the SAME tile
+-- (only the tile the bot stands on, only the pack) whenever the backpack holds fewer than TOPUP_BELOW of them.
+local function topUpFromTile()
+  if dropMode or getInventory():findItem(pack) >= TOPUP_BELOW then return 0 end
+  local bx, by = botTile()
+  local n = 0
+  for _, o in ipairs(getObjects()) do
+    if o.id == pack and onTile(o, bx, by) then
+      if not getInventory():canCollect(pack) then break end
+      collectRequest(o.oid)
+      n = n + 1
+    end
+  end
+  if n > 0 then listenEvents(0.3) end
+  return n
+end
+
+-- ===== Step 4: open one pack =====
+local function openOne()
+  local packsBefore = getInventory():findItem(pack)
+  if OPEN_METHOD == "use" then
+    bot:use(pack)
+  else
+    bot:place(0, 0, pack)                         -- "click" the pack on the bot's own tile
+  end
+  listenEvents(OPEN_WAIT_MS / 1000)
+  for i = 1, 10 do                                -- wait up to ~2 s more for the server to answer
+    if getInventory():findItem(pack) < packsBefore then return true end
+    listenEvents(0.2)
+  end
+  return getInventory():findItem(pack) < packsBefore
+end
+
+-- ===== Steps 6 + 7: drop round at the depot, facing left =====
+local function tileFgLocal(x, y)                  -- block id of a tile (nil outside the world)
+  local t = getTile(x, y)
+  return t and t.fg or nil
+end
+
+-- Stands on the depot facing left: comes from the tile on the right, then steps onto the depot. When there is no way
+-- from where the bot is, it respawns first and walks from the white door.
+local function standFacingLeft(sx, sy)
+  bot:setAutoCollect(false)                       -- re-asserted before every walk: nothing is collected on the way
+  if not reachable(sx, sy) then
+    respawnToDoor()
+  end
+  if tileFgLocal(sx + 1, sy) == 0 then goTo(sx + 1, sy) end   -- come from the right so the last step is leftwards
+  goTo(sx, sy)
+  bot:setDirection(true)                          -- face left (the drop lands on the tile to the left)
+  listenEvents(0.1)
+  local bx, by = botTile()
+  return bx == sx and by == sy
+end
+
+-- waits up to `secs` for the item count to go down (the server answer can take a moment)
+local function waitDropped(id, before, secs)
+  for i = 1, math.floor(secs / 0.25) do
+    listenEvents(0.25)
+    if getInventory():findItem(id) < before then return true end
+  end
+  return getInventory():findItem(id) < before
+end
+
+local function dropHere(id, count)
+  local before = getInventory():findItem(id)
+  lastNotice = nil
+  bot:fastDrop(id, count)
+  if waitDropped(id, before, 1.5) then return true end
+  if lastNotice then
+    print("  server says: " .. lastNotice)               -- e.g. "You can't drop that here, face somewhere with open space"
+    return false
+  end
+  bot:drop(id, count)
+  if waitDropped(id, before, 2.0) then return true end
+  if lastNotice then print("  server says: " .. lastNotice) end
+  return false
+end
+
+-- ===== The depot from the START / END signs =====
+-- The depot is the area between a sign labelled START and a sign labelled END (read from the world snapshot). Every
+-- empty tile inside it is a "pile" the seeds are dropped on: a tile holds at most MAX_KINDS_PER_PILE different kinds and
+-- at most PILE_STACK_MAX of one kind. The bot stands one tile to the right of the pile tile and faces left.
+local depotRect = nil                             -- { x0, y0, x1, y1, tiles = { {x=,y=}, ... } } or nil (signs not found)
+local signCache = {}
+
+local function isSignItem(id)
+  local c = signCache[id]
+  if c == nil then
+    local info = getInfo(id)
+    c = (info and info.name and info.name:lower():find("sign", 1, true)) and true or false
+    signCache[id] = c
+  end
+  return c
+end
+
+local function findDepotRect()
+  local w = bot:getWorld()
+  local width = w.x or 100
+  local sx, sy, ex, ey
+  for y = 0, 59 do
+    for x = 0, width - 1 do
+      local t = w:getTile(x, y)
+      if t and t.fg ~= 0 and isSignItem(t.fg) and t:hasExtra() then
+        local extra = t:getExtra()
+        local label = extra and extra.label
+        if label then
+          local u = (label:upper():gsub("^%s+", ""))
+          u = (u:gsub("%s+$", ""))
+          if u == SIGN_START then sx, sy = x, y
+          elseif u == SIGN_END then ex, ey = x, y end
+        end
+      end
+    end
+  end
+  if not sx or not ex then
+    print("Depot signs: START " .. (sx and (sx .. "," .. sy) or "NOT found") .. ", END " .. (ex and (ex .. "," .. ey) or "NOT found")
+      .. ". Put a sign reading " .. SIGN_START .. " and one reading " .. SIGN_END .. " in the world; the area between them is the depot.")
+    return nil
+  end
+  local x0, x1 = math.min(sx, ex), math.max(sx, ex)
+  local y0, y1 = math.min(sy, ey), math.max(sy, ey)
+  -- The piles are listed in the order the depot is FILLED: from the START sign towards the END sign (row by row when the
+  -- signs are not on one row). The first pile is next to START, the last one next to END.
+  local tiles = {}
+  local stepY = (ey >= sy) and 1 or -1
+  local stepX = (ex >= sx) and 1 or -1
+  local xFrom, xTo = (stepX == 1) and x0 or x1, (stepX == 1) and x1 or x0
+  local y = sy
+  while true do
+    for x = xFrom, xTo, stepX do
+      local t = w:getTile(x, y)
+      local stand = w:getTile(x + 1, y)
+      -- the pile tile itself must be empty, and so must the tile to its right (the bot stands there, inside the area)
+      if t and t.fg == 0 and x + 1 <= x1 and stand and stand.fg == 0 then
+        tiles[#tiles + 1] = { x = x, y = y, n = #tiles + 1 }
+      end
+    end
+    if y == ey then break end
+    y = y + stepY
+  end
+  print("Depot: START sign at " .. sx .. "," .. sy .. ", END sign at " .. ex .. "," .. ey .. ", " .. #tiles
+    .. " usable pile tile(s), up to " .. MAX_KINDS_PER_PILE .. " kinds x " .. PILE_STACK_MAX .. " each.")
+  return { x0 = x0, y0 = y0, x1 = x1, y1 = y1, tiles = tiles }
+end
+
+-- What lies on every depot tile right now: key "x,y" -> { kinds = n, per = { [itemId] = count } } (from the objects)
+local function pileState()
+  local st = {}
+  for _, o in ipairs(getObjects()) do
+    local ox, oy = objTile(o)
+    if ox >= depotRect.x0 and ox <= depotRect.x1 and oy >= depotRect.y0 and oy <= depotRect.y1 then
+      local key = ox .. "," .. oy
+      local p = st[key]
+      if not p then p = { kinds = 0, per = {} }; st[key] = p end
+      if not p.per[o.id] then p.kinds = p.kinds + 1 end
+      p.per[o.id] = (p.per[o.id] or 0) + (o.count or 1)
+    end
+  end
+  return st
+end
+
+-- The tile to drop `id` on: first a pile that already holds this kind and has room below PILE_STACK_MAX (fill it up to the
+-- top), otherwise the first pile with fewer than MAX_KINDS_PER_PILE kinds. Returns the tile and how many fit.
+local function pickTarget(id, bad)
+  local st = pileState()
+  for _, t in ipairs(depotRect.tiles) do
+    local key = t.x .. "," .. t.y
+    local p = st[key]
+    if not bad[key] and p and p.per[id] and p.per[id] < PILE_STACK_MAX then
+      return t, PILE_STACK_MAX - p.per[id]
+    end
+  end
+  for _, t in ipairs(depotRect.tiles) do
+    local key = t.x .. "," .. t.y
+    local p = st[key]
+    if not bad[key] and (not p or (p.kinds < MAX_KINDS_PER_PILE and not p.per[id])) then
+      return t, PILE_STACK_MAX
+    end
+  end
+  return nil
+end
+
+-- Drops a whole stack into the depot, pile by pile. Returns true when all of it is dropped.
+local function dropStackRange(s)
+  local remaining = s.count
+  local bad = {}
+  local standFails = 0
+  for loop = 1, 120 do
+    if remaining <= 0 then return true end
+    local tile, room = pickTarget(s.id, bad)
+    if not tile then
+      print("The depot is FULL: every pile from the START sign up to the END sign is used (" .. #depotRect.tiles
+        .. " piles). " .. remaining .. " x " .. itemName(s.id) .. " could not be dropped, stopping.")
+      return false
+    end
+    local amount = math.min(remaining, room)
+    local key = tile.x .. "," .. tile.y
+    if standFacingLeft(tile.x + 1, tile.y) then
+      standFails = 0
+      if dropHere(s.id, amount) then
+        remaining = remaining - amount
+        print("  dropped " .. amount .. " x " .. itemName(s.id) .. " on pile " .. tile.n .. "/" .. #depotRect.tiles
+          .. " (" .. key .. "), " .. remaining .. " to go")
+        listenEvents(0.5)                         -- let the new object show up before the next decision
+      else
+        print("  drop refused on the pile " .. key .. ", trying another pile")
+        bad[key] = true
+      end
+    else
+      local bx, by = botTile()
+      standFails = standFails + 1
+      print("  could not stand at " .. (tile.x + 1) .. "," .. tile.y .. " (bot at " .. bx .. "," .. by .. ", try "
+        .. standFails .. "/3)")
+      bad[key] = true
+      if standFails >= 3 then
+        print("NO WALKABLE PATH into the depot. Check that the bot can reach the area between the START and END signs.")
+        return false
+      end
+    end
+  end
+  return remaining <= 0
+end
+
+-- The depot only exists where the START and END signs are. They are looked up again when they were not found before.
+local function dropStack(s)
+  if not depotRect then depotRect = findDepotRect() end
+  if not depotRect then
+    print("Cannot drop " .. itemName(s.id) .. ": the START and END signs of the depot were not found in the world.")
+    return false
+  end
+  return dropStackRange(s)
+end
+
+-- minOver: drop every seed stack holding MORE than this (default DROP_OTHERS_OVER; 0 = every seed stack, used when the
+-- backpack is full).
+local function dropRound(minOver)
+  minOver = minOver or DROP_OTHERS_OVER
+  dropMode = true                                 -- NO collecting at all until the round is over
+  bot:setAutoCollect(false)
+  local todo = {}
+  for _, s in ipairs((seedStacks())) do
+    if s.count > minOver then todo[#todo + 1] = s end
+  end
+  table.sort(todo, function(a, b) return a.count > b.count end)
+  local ok = true
+  local _, unitsStart = seedStacks()
+  local expected = unitsStart
+  for _, s in ipairs(todo) do
+    local name = itemName(s.id)
+    if not dropStack(s) then ok = false break end
+    expected = expected - s.count
+    print("Dropped " .. s.count .. " x " .. name .. " into the depot")
+    local _, unitsNow = seedStacks()
+    if unitsNow > expected then                   -- more seeds than expected: something was picked up
+      print("WARNING: " .. (unitsNow - expected) .. " seed(s) were picked up during the drop round (expected " .. expected
+        .. ", have " .. unitsNow .. ").")
+      expected = unitsNow
+    end
+  end
+  bot:setAutoCollect(false)                       -- stays off: this script only collects when it asks for it
+  dropMode = false
+  return ok
+end
+
+-- ===== Main =====
+if not pack then
+  print("Could not find the item '" .. PACK_NAME .. "' (set PACK_ID in the settings).")
+  return
+end
+if not enterWorld() then return end
+lastX, lastY = botTile()
+findDoor()
+depotRect = findDepotRect()                       -- the area between the START and END signs (nil = not found)
+print("Pack: " .. pack .. " = " .. itemName(pack) .. ", "
+  .. (doorFound and ("white door at " .. doorX .. "," .. doorY) or "white door not found (no respawn)"))
+if ENABLE_DROP and not depotRect then
+  print("STOPPED: dropping is enabled but the depot (START / END signs) was not found, nothing would be dropped.")
+  return
+end
+
+local opened, fails, rounds = 0, 0, 0
+local stop = false
+while not stop do
+  if STOP_AFTER_PACKS and opened >= STOP_AFTER_PACKS then break end
+  if not enterWorld() then break end              -- also brings the bot back after a reconnect
+  guard(true)
+
+  -- check the seeds in the backpack first: one stack at START_DROP_AT or more -> drop round before anything else
+  local fullNow = backpackFull()
+  if fullNow or hasStackAtLeast(START_DROP_AT) then
+    if ENABLE_DROP then
+      rounds = rounds + 1
+      print((fullNow and "The backpack is full, drop ALL seeds" or ("A seed stack holds " .. START_DROP_AT .. " or more"))
+        .. " - drop round " .. rounds .. " first")
+      if not dropRound(fullNow and 0 or nil) then break end
+    else
+      print("[TEST] " .. (fullNow and "The backpack is full" or ("A seed stack holds " .. START_DROP_AT .. " or more"))
+        .. ": a drop round would start here (ENABLE_DROP = false). " .. stackSummary(5))
+    end
+  end
+
+  -- steps 2 + 3: no such stack -> look at all piles of packs and go to the one with the FEWEST packs
+  local pile = smallestPile()
+  if pile then
+    print("Pile with the fewest packs: " .. pile.x .. "," .. pile.y .. " (" .. pile.count .. " pack(s))")
+    if not collectPile(pile) and smallestPile() then goto nextCycle end   -- could not stand there: try the next pile
+  end
+
+  if getInventory():findItem(pack) <= 0 and not smallestPile() then break end   -- nothing left anywhere
+  if not pile then
+    print("No pile of packs to stand on, opening the packs from the backpack where the bot is.")
+  end
+
+  -- steps 4 + 5: open until one seed stack is full (or the packs are gone)
+  local gotFull, dropAll = false, false
+  while true do
+    topUpFromTile()                               -- standing on the pile: the packs of THIS tile flow into the backpack
+    if getInventory():findItem(pack) <= 0 then break end   -- this pile is used up -> the next smallest pile (outer loop)
+    if STOP_AFTER_PACKS and opened >= STOP_AFTER_PACKS then break end
+    guard(true)
+    local seedsBefore = seedMap()
+    local packsBefore = getInventory():findItem(pack)
+    if openOne() then
+      fails = 0
+      opened = opened + 1
+      local stacks, unitsAfter = seedStacks()
+      local gained, gainedTotal = gainedText(seedsBefore, seedMap())
+      local packsAfter = getInventory():findItem(pack)
+      print("Pack " .. opened .. " gave " .. gainedTotal .. " seed(s): " .. gained)
+      local under, px, py = packsUnderBot()
+      print("  at " .. px .. "," .. py .. " (" .. under .. " pack(s) lying on this tile) | packs " .. packsBefore .. " -> " .. packsAfter .. (packsBefore - packsAfter ~= 1 and "  <-- changed by " .. (packsBefore - packsAfter) or "")
+        .. " | backpack: " .. #stacks .. " seed kind(s), " .. unitsAfter .. " seeds in total | closest to " .. DROP_AT
+        .. ": " .. stackSummary(3))
+      local isFull = backpackFull()
+      if isFull or fullStack() then
+        if ENABLE_DROP then
+          gotFull = true
+          dropAll = isFull                           -- backpack full -> ALL seeds go to the depot
+        else
+          print("[TEST] " .. (isFull and "The backpack is full" or ("A seed stack reached " .. DROP_AT))
+            .. ": a drop round would start here (ENABLE_DROP = false), stopping.")
+          stop = true
+        end
+        break
+      end
+    else
+      if backpackFull() and ENABLE_DROP then         -- a full backpack stops packs from opening: empty it into the depot
+        print("The pack did not open and the backpack is full, dropping all seeds.")
+        gotFull, dropAll = true, true
+        break
+      end
+      fails = fails + 1
+      print("The pack did not open (" .. fails .. "/" .. MAX_FAILS .. "). Backpack full? Wrong OPEN_METHOD?")
+      if fails >= MAX_FAILS then
+        print("STOPPED: packs do not open any more.")
+        stop = true
+        break
+      end
+      sleep(1500)
+    end
+  end
+
+  -- steps 6 + 7: drop round, then back to step 2
+  if gotFull and not stop then
+    rounds = rounds + 1
+    print((dropAll and "The backpack is full, drop ALL seeds" or ("A seed stack reached " .. DROP_AT)) .. ", drop round " .. rounds)
+    if not dropRound(dropAll and 0 or nil) then stop = true end
+  end
+  ::nextCycle::
+end
+
+print("Done: opened " .. opened .. " pack(s), " .. rounds .. " drop round(s), " .. getInventory():findItem(pack)
+  .. " pack(s) left in the backpack, reconnects handled " .. recoveries .. ".")
