@@ -54,7 +54,10 @@ local OBJ_DY           = 0      -- extra whole-tile correction, normally 0
 local FULL_MARGIN      = 3      -- the backpack is "full" with this many free slots left or fewer -> drop ALL seeds at the depot
 local MAX_TRIES        = 3      -- pickup attempts per pile before it is skipped
 local TOPUP_BELOW      = 150    -- standing on the pile: take more packs of that tile while the backpack holds fewer than this
-local OPEN_WAIT_MS     = 500    -- pause after opening a pack before the result is read
+local PLACE_DELAY_MS   = 120    -- the bot's wait after each "click" on a pack (nil = leave as it is, the default is 500). LOWER = FASTER, but
+                               -- too low can make the server disconnect the bot: raise it again if "Error connecting" shows up
+local OPEN_TIMEOUT_S   = 3      -- how long to wait for the server to confirm ONE pack (it returns as soon as the pack count drops)
+local LOG_EVERY        = 5      -- the detail line (position, kinds, closest to 200) is printed every this many packs (1 = every pack)
 local MAX_FAILS        = 4      -- packs in a row that did not open -> stop
 -- TEST PHASE 1: only go to the world, pick up packs and OPEN them. Nothing is dropped and the bot never walks to the
 -- depot. When opening works, set ENABLE_DROP = true (and STOP_AFTER_PACKS = nil) for phase 2.
@@ -70,6 +73,7 @@ local LOCK_IDS         = { 242, 1796, 7188, 11550 }   -- World / Diamond / Blue 
 -- ===== Setup =====
 local bot = getBot()
 if WALK_DELAY_MS then bot.walk_delay = WALK_DELAY_MS end
+if PLACE_DELAY_MS then bot.place_delay = PLACE_DELAY_MS end
 bot:setAutoCollect(false)                         -- nothing is picked up unless this script asks for it
 
 local lock = {}
@@ -195,6 +199,7 @@ local function recover()
   sleep(1500)                                     -- let the world and inventory finish loading
   bot:setAutoCollect(false)
   if WALK_DELAY_MS then bot.walk_delay = WALK_DELAY_MS end
+  if PLACE_DELAY_MS then bot.place_delay = PLACE_DELAY_MS end
   if lastX then
     if goTo(lastX, lastY) then
       print("Back at the work position " .. lastX .. "," .. lastY .. ", continuing.")
@@ -537,12 +542,11 @@ local function openOne()
   else
     bot:place(0, 0, pack)                         -- "click" the pack on the bot's own tile
   end
-  listenEvents(OPEN_WAIT_MS / 1000)
-  for i = 1, 10 do                                -- wait up to ~2 s more for the server to answer
+  for i = 1, math.floor(OPEN_TIMEOUT_S / 0.05) do -- returns as soon as the server has taken the pack
+    listenEvents(0.05)
     if getInventory():findItem(pack) < packsBefore then return true end
-    listenEvents(0.2)
   end
-  return getInventory():findItem(pack) < packsBefore
+  return false
 end
 
 -- ===== Steps 6 + 7: drop round at the depot, facing left =====
@@ -827,26 +831,33 @@ while not stop do
 
   -- steps 4 + 5: open until one seed stack is full (or the packs are gone)
   local gotFull, dropAll = false, false
+  local prevMap = nil
   while true do
     topUpFromTile()                               -- standing on the pile: the packs of THIS tile flow into the backpack
     if getInventory():findItem(pack) <= 0 then break end   -- this pile is used up -> the next smallest pile (outer loop)
     if STOP_AFTER_PACKS and opened >= STOP_AFTER_PACKS then break end
-    guard(true)
-    local seedsBefore = seedMap()
+    guard()
+    local seedsBefore = prevMap or seedMap()      -- the map after the previous pack is reused (no extra request)
     local packsBefore = getInventory():findItem(pack)
     if openOne() then
       fails = 0
       opened = opened + 1
-      local stacks, unitsAfter = seedStacks()
-      local gained, gainedTotal = gainedText(seedsBefore, seedMap())
-      local packsAfter = getInventory():findItem(pack)
+      local seedsAfter = seedMap()
+      prevMap = seedsAfter
+      local gained, gainedTotal = gainedText(seedsBefore, seedsAfter)
       print("Pack " .. opened .. " gave " .. gainedTotal .. " seed(s): " .. gained)
-      local under, px, py = packsUnderBot()
-      print("  at " .. px .. "," .. py .. " (" .. under .. " pack(s) lying on this tile) | packs " .. packsBefore .. " -> " .. packsAfter .. (packsBefore - packsAfter ~= 1 and "  <-- changed by " .. (packsBefore - packsAfter) or "")
-        .. " | backpack: " .. #stacks .. " seed kind(s), " .. unitsAfter .. " seeds in total | closest to " .. DROP_AT
-        .. ": " .. stackSummary(3))
+      if opened % LOG_EVERY == 0 then
+        local stacks, unitsAfter = seedStacks()
+        local under, px, py = packsUnderBot()
+        print("  at " .. px .. "," .. py .. " (" .. under .. " pack(s) lying on this tile) | packs "
+          .. getInventory():findItem(pack) .. " in the backpack | backpack: " .. #stacks .. " seed kind(s), " .. unitsAfter
+          .. " seeds in total | closest to " .. DROP_AT .. ": " .. stackSummary(3))
+      end
+      local reached = false
+      for _, n in pairs(seedsAfter) do if n >= DROP_AT then reached = true break end end
       local isFull = backpackFull()
-      if isFull or fullStack() then
+      if isFull or reached then
+        prevMap = nil
         if ENABLE_DROP then
           gotFull = true
           dropAll = isFull                           -- backpack full -> ALL seeds go to the depot
