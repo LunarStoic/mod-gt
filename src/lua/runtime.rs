@@ -758,6 +758,11 @@ impl LuaUserData for LuaTile {
                     tbl.set("type", "dice")?;
                     tbl.set("symbol", *symbol)?;
                 }
+                TileType::VendingMachine { item_id, price } => {
+                    tbl.set("type", "vending")?;
+                    tbl.set("item_id", *item_id)?;
+                    tbl.set("price", *price)?;
+                }
                 _ => {
                     tbl.set("type", "unknown")?;
                 }

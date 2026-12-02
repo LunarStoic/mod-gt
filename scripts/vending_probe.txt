@@ -1,0 +1,77 @@
+-- PROBE ONLY: lists the vending machines of the world the bot is in, walks next to one, wrenches it and prints the
+-- dialog the game sends back. It changes NOTHING (no drop, no stock, no price change, no trash, no file functions).
+-- Goal: see the exact dialog text so the real "auto restock" script can answer it correctly.
+-- Run it with the bot standing in the world that has the vending machines, then send the "[Dialog]" lines to Claude.
+
+local WHICH = 1            -- which vending machine of the list to wrench (1 = nearest to the bot)
+local WALK_DELAY_MS = 100
+
+local bot = getBot()
+if WALK_DELAY_MS then bot.walk_delay = WALK_DELAY_MS end
+bot:setAutoCollect(false)
+
+if bot.status ~= "in_game" or not bot:isInWorld() then
+  print("The bot is not in a world. Enter the world with the vending machines first.")
+  return
+end
+
+local dialogs = 0
+addEvent(Event.variantlist, function(vl, net_id)
+  local fn = vl:get(0):getString()
+  if fn == "OnDialogRequest" then
+    dialogs = dialogs + 1
+    local text = vl:get(1):getString()
+    print("[Dialog #" .. dialogs .. "] " .. text:gsub("\n", " / "))
+  elseif fn == "OnTextOverlay" or fn == "OnConsoleMessage" then
+    print("[Server] " .. vl:get(1):getString())
+  end
+end)
+
+local me = getLocal()
+local mx, my = math.floor(me.posx / 32), math.floor(me.posy / 32)
+local w = bot:getWorld()
+local found = {}
+for y = 0, 59 do
+  for x = 0, (w.x or 100) - 1 do
+    local t = w:getTile(x, y)
+    if t and t.fg ~= 0 then
+      local info = getInfo(t.fg)
+      if info and info.name and info.name:lower():find("vend", 1, true) then
+        local ex = t:hasExtra() and t:getExtra() or nil
+        local holds = ex and ex.type == "vending" and (" holds item " .. tostring(ex.item_id) .. " price " .. tostring(ex.price)) or ""
+        found[#found + 1] = { x = x, y = y, id = t.fg, name = info.name .. holds, d = math.abs(x - mx) + math.abs(y - my) }
+      end
+    end
+  end
+end
+table.sort(found, function(a, b) return a.d < b.d end)
+print(#found .. " vending machine(s) found:")
+for i, v in ipairs(found) do
+  if i > 15 then print("  ..."); break end
+  print("  " .. i .. ". " .. v.name .. " (id " .. v.id .. ") at " .. v.x .. "," .. v.y)
+end
+local v = found[WHICH]
+if not v then
+  print("Nothing to wrench (WHICH = " .. WHICH .. ").")
+  return
+end
+
+-- stand on a free tile next to the machine (left, right, below)
+local spots = { { v.x - 1, v.y }, { v.x + 1, v.y }, { v.x, v.y + 1 } }
+local stood = false
+for _, s in ipairs(spots) do
+  local t = w:getTile(s[1], s[2])
+  if t and t.fg == 0 then
+    bot:findPath(s[1], s[2])
+    listenEvents(0.3)
+    local bx, by = math.floor(getLocal().posx / 32), math.floor(getLocal().posy / 32)
+    if math.abs(bx - s[1]) <= 1 and math.abs(by - s[2]) <= 1 then stood = true break end
+  end
+end
+if not stood then print("Could not walk next to the machine at " .. v.x .. "," .. v.y .. ".") return end
+
+print("Wrenching the machine at " .. v.x .. "," .. v.y)
+bot:wrench(v.x, v.y)
+listenEvents(3)
+if dialogs == 0 then print("No dialog arrived. Wrench from another side or check the [Server] lines above.") end
+print("Probe done. Nothing was changed.")
