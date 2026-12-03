@@ -1,9 +1,9 @@
-//! Persists ltoken-based bots (the Google and Ltoken tabs) so they survive a restart.
+//! Persists bots (Google/Ltoken tabs and GrowID) so they survive a restart.
 //!
 //! The file lives in `data/bots.json` next to `user.json` (the Docker volume).
-//! It holds the latest `token|rid|mac|wk` string of each bot, which is equivalent to
-//! an account login, so the file is created readable by the owner only (Unix).
-//! Legacy bots are not stored because their password is deliberately never saved.
+//! It holds the latest `token|rid|mac|wk` string of each ltoken bot and, for GrowID bots,
+//! the username and password (plain text, saved because the user asked for it). Both are
+//! equivalent to an account login, so the file is created readable by the owner only (Unix).
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -23,6 +23,13 @@ pub struct SavedProxy {
     pub password: Option<String>,
 }
 
+/// GrowID credentials, stored in plain text at the user's explicit request.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedLegacy {
+    pub username: String,
+    pub password: String,
+}
+
 /// Settings changed from the dashboard (auto-collect, do-not-collect list, delays, ...).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedSettings {
@@ -40,8 +47,12 @@ pub struct SavedSettings {
 pub struct SavedBot {
     /// Stable id, independent of the per-run numeric bot id.
     pub key: String,
-    /// Latest `token|rid|mac|wk`.
+    /// Latest `token|rid|mac|wk` (empty for GrowID bots).
+    #[serde(default)]
     pub ltoken: String,
+    /// GrowID login (username + password), only for bots added with the GrowID form.
+    #[serde(default)]
+    pub legacy: Option<SavedLegacy>,
     pub proxy: Option<SavedProxy>,
     /// Absent in files written by older versions.
     #[serde(default)]

@@ -104,7 +104,7 @@ impl Default for BotDelays {
         Self {
             place_ms:             500,
             walk_ms:              500,
-            twofa_secs:           120,
+            twofa_secs:           600,
             server_overload_secs: 30,
             too_many_logins_secs: 5,
             maintenance_secs:     600,

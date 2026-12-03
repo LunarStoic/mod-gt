@@ -114,6 +114,10 @@ struct RedirectData {
 /// Wait before retrying after a connection attempt fails, like the official client
 /// ("Error connecting! ... Trying again in 30 seconds").
 const CONNECT_RETRY_MS: u64 = 30_000;
+/// Wait after an Advanced Account Protection (2FA) logon failure, and how many such failures in a row are
+/// tolerated before auto-reconnect is switched off.
+const TWOFA_RETRY_SECS: u64 = 600;
+const TWOFA_MAX_FAILS: u32 = 3;
 
 pub struct Bot {
     host: BotHost,
@@ -207,6 +211,7 @@ pub struct Bot {
     /// Set when an `action|log` with "Advanced Account Protection" is received,
     /// so the subsequent `action|logon_fail` knows to apply the 120 s cooldown.
     pending_2fa: bool,
+    twofa_fails: u32,
     /// Set when an `action|log` with "Server requesting that you re-logon" is received,
     /// so the subsequent `action|logon_fail` knows a re-logon was requested.
     pending_relogon: bool,
@@ -249,6 +254,8 @@ impl Bot {
         items_dat: Arc<ItemsDat>,
         bot_id: u32,
         ws_tx: Option<WsTx>,
+        persist_key: Option<String>,
+        start_paused: bool,
     ) -> Self {
         let log_state = Arc::clone(&state);
         let log_ws_tx = ws_tx.clone();
@@ -269,7 +276,14 @@ impl Bot {
                 });
             }
         };
-        let creds = fetch_credentials(username, password, proxy.as_ref(), &mut log_fn);
+        // A paused bot (saved GrowID bot restored at startup) makes no request until Reconnect;
+        // refresh_token then falls back to a full login with the saved username and password.
+        let (creds_ltoken, creds_meta, creds_addr) = if start_paused {
+            (String::new(), String::new(), None)
+        } else {
+            let c = fetch_credentials(username, password, proxy.as_ref(), &mut log_fn);
+            (c.ltoken, c.meta, Some(c.addr))
+        };
 
         let mac = random_mac();
         let hash = hash_string(&format!("{}RT", mac));
@@ -285,8 +299,8 @@ impl Bot {
             login_method: LoginMethod::Legacy {
                 password: password.to_string(),
             },
-            ltoken: creds.ltoken,
-            meta: creds.meta,
+            ltoken: creds_ltoken,
+            meta: creds_meta,
             mac,
             hash,
             hash2,
@@ -331,6 +345,7 @@ impl Bot {
             persist_key: None,
             last_bubble: String::new(),
             pending_2fa: false,
+            twofa_fails: 0,
             pending_relogon: false,
             pending_server_overload: false,
             pending_too_many_logins: false,
@@ -350,7 +365,16 @@ impl Bot {
             s.collect_radius_tiles = bot.collect_radius_tiles;
             s.collect_blacklist = sorted_blacklist_vec(&bot.collect_blacklist);
         }
-        bot.connect_to(creds.addr);
+        bot.persist_key = persist_key.clone();
+        if let Some(key) = &persist_key {
+            if let Some(saved) = crate::bot_store::load_settings(key) {
+                bot.apply_saved_settings(&saved);
+            }
+        }
+        match creds_addr {
+            Some(addr) => bot.connect_to(addr),
+            None => bot.set_stopped(),
+        }
         bot
     }
 
@@ -515,6 +539,7 @@ rid|{rid}\nplatformID|0,1,1\ndeviceVersion|0\ncountry|jp\nhash|{hash}\nmac|{mac}
             persist_key: None,
             last_bubble: String::new(),
             pending_2fa: false,
+            twofa_fails: 0,
             pending_relogon: false,
             pending_server_overload: false,
             pending_too_many_logins: false,
@@ -598,6 +623,9 @@ rid|{rid}\nplatformID|0,1,1\ndeviceVersion|0\ncountry|jp\nhash|{hash}\nmac|{mac}
 
     /// Writes the current `token|rid|mac|wk` to the bot store (no-op for unsaved bots).
     fn persist_token(&self) {
+        if !matches!(self.login_method, LoginMethod::Ltoken) {
+            return; // GrowID bots log in again with the saved username/password
+        }
         if let Some(key) = &self.persist_key {
             crate::bot_store::update_token(
                 key,
@@ -1091,15 +1119,33 @@ failing, remove this bot and add it again with Google."
                             if s.contains("action|logon_fail") {
                                 if self.pending_2fa {
                                     self.pending_2fa = false;
-                                    let secs = self.delays.twofa_secs;
-                                    self.log_console(format!(
-                                        "[Bot] Logon failed — 2FA (Advanced Account Protection). Retrying in {secs} s."
-                                    ));
+                                    self.twofa_fails += 1;
                                     self.state.write().unwrap().status = BotStatus::TwoFactorAuth;
-                                    self.reconnect_after = Some(
-                                        std::time::Instant::now()
-                                            + std::time::Duration::from_secs(secs),
-                                    );
+                                    if self.twofa_fails >= TWOFA_MAX_FAILS {
+                                        // Still blocked after several tries: stop hammering the login, switch
+                                        // auto-reconnect off. The user approves the email, then presses Reconnect.
+                                        self.log_console(format!(
+                                            "[Bot] Logon failed — 2FA (Advanced Account Protection) {} times in a row. \
+Auto-reconnect is now OFF. Approve the verification email, then press Reconnect.",
+                                            self.twofa_fails
+                                        ));
+                                        self.twofa_fails = 0;
+                                        self.auto_reconnect = false;
+                                        self.state.write().unwrap().auto_reconnect = false;
+                                        self.persist_settings();
+                                        self.reconnect_after = None;
+                                    } else {
+                                        self.log_console(format!(
+                                            "[Bot] Logon failed — 2FA (Advanced Account Protection), try {}/{}. Retrying in {} min.",
+                                            self.twofa_fails,
+                                            TWOFA_MAX_FAILS,
+                                            TWOFA_RETRY_SECS / 60
+                                        ));
+                                        self.reconnect_after = Some(
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_secs(TWOFA_RETRY_SECS),
+                                        );
+                                    }
                                     self.emit(WsEvent::BotStatus {
                                         bot_id: self.bot_id,
                                         status: "two_factor_auth".into(),
@@ -1581,6 +1627,7 @@ failing, remove this bot and add it again with Google."
                         "[Bot] ltoken string: {}|{}|{}|{}",
                         self.ltoken, self.rid, self.mac, self.wk
                     ));
+                    self.twofa_fails = 0;
                     {
                         let mut s = self.state.write().unwrap();
                         s.status = BotStatus::InGame;

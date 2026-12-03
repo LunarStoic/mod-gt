@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use crate::bot::{Socks5Config};
-use crate::bot_store::{SavedBot, SavedProxy};
+use crate::bot_store::{SavedBot, SavedLegacy, SavedProxy};
 use crate::bot_state::{BotCommand, BotState, BotStatus, CmdSender};
 use crate::events::{WsEvent, WsTx};
 use crate::items::ItemsDat;
@@ -42,7 +42,27 @@ impl BotManager {
         Self { next_id: 0, bots: HashMap::new(), items_dat: Arc::new(ItemsDat::load()), ws_tx }
     }
 
+    /// Spawns a GrowID bot and remembers username + password so it is restored after a restart.
     pub fn spawn(&mut self, username: String, password: String, proxy: Option<Socks5Config>) -> u32 {
+        let key = uuid::Uuid::new_v4().to_string();
+        crate::bot_store::upsert(SavedBot {
+            key: key.clone(),
+            ltoken: String::new(),
+            legacy: Some(SavedLegacy { username: username.clone(), password: password.clone() }),
+            proxy: proxy.as_ref().map(SavedProxy::from_config),
+            settings: None,
+        });
+        self.spawn_legacy_with_key(username, password, proxy, key, false)
+    }
+
+    fn spawn_legacy_with_key(
+        &mut self,
+        username: String,
+        password: String,
+        proxy: Option<Socks5Config>,
+        key: String,
+        paused: bool,
+    ) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -52,7 +72,7 @@ impl BotManager {
         let pass        = password.clone();
 
         let state = Arc::new(RwLock::new(BotState {
-            status: BotStatus::Connecting,
+            status: if paused { BotStatus::Stopped } else { BotStatus::Connecting },
             ..Default::default()
         }));
         let state_clone = state.clone();
@@ -61,10 +81,11 @@ impl BotManager {
 
         let items_dat = self.items_dat.clone();
         let ws_tx_clone = self.ws_tx.clone();
+        let bot_key = key.clone();
 
         std::thread::spawn(move || {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut bot = crate::bot::Bot::new(&uname, &pass, proxy, state_clone, cmd_rx, items_dat, id, Some(ws_tx_clone));
+                let mut bot = crate::bot::Bot::new(&uname, &pass, proxy, state_clone, cmd_rx, items_dat, id, Some(ws_tx_clone), Some(bot_key), paused);
                 bot.run(stop_clone);
             })) {
                 Ok(_)  => println!("[Bot:{id}] Stopped."),
@@ -72,7 +93,7 @@ impl BotManager {
             }
         });
 
-        self.bots.insert(id, BotEntry { username: username.clone(), stop_flag, state, cmd_tx, persist_key: None });
+        self.bots.insert(id, BotEntry { username: username.clone(), stop_flag, state, cmd_tx, persist_key: Some(key) });
         let _ = self.ws_tx.send(WsEvent::BotAdded { bot_id: id, username });
         id
     }
@@ -83,6 +104,7 @@ impl BotManager {
         crate::bot_store::upsert(SavedBot {
             key: key.clone(),
             ltoken: ltoken_str.clone(),
+            legacy: None,
             proxy: proxy.as_ref().map(SavedProxy::from_config),
             settings: None,
         });
@@ -104,7 +126,14 @@ impl BotManager {
         }
         for bot in saved {
             let proxy = bot.proxy.as_ref().and_then(SavedProxy::to_config);
-            self.spawn_ltoken_with_key(bot.ltoken, proxy, bot.key, !autostart);
+            match bot.legacy {
+                Some(l) => {
+                    self.spawn_legacy_with_key(l.username, l.password, proxy, bot.key, !autostart);
+                }
+                None => {
+                    self.spawn_ltoken_with_key(bot.ltoken, proxy, bot.key, !autostart);
+                }
+            }
         }
     }
 
