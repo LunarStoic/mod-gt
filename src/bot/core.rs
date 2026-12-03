@@ -224,6 +224,7 @@ pub struct Bot {
     pending_maintenance: bool,
     /// Set to true to make the `run` loop exit on the next iteration.
     stop_requested: bool,
+    run_stop: Option<Arc<AtomicBool>>,
     /// This bot's ID in the BotManager (used to tag WS events).
     pub bot_id: u32,
     /// Broadcast sender for real-time WebSocket events (None when running standalone).
@@ -336,6 +337,7 @@ impl Bot {
             pending_update_required: false,
             pending_maintenance: false,
             stop_requested: false,
+            run_stop: None,
             bot_id,
             ws_tx,
             last_ping: 0,
@@ -519,6 +521,7 @@ rid|{rid}\nplatformID|0,1,1\ndeviceVersion|0\ncountry|jp\nhash|{hash}\nmac|{mac}
             pending_update_required: false,
             pending_maintenance: false,
             stop_requested: false,
+            run_stop: None,
             bot_id,
             ws_tx,
             last_ping: 0,
@@ -784,12 +787,15 @@ rid|{}\nplatformID|0,1,1\ndeviceVersion|0\ncountry|jp\nhash|{}\nmac|{}\nwk|{}\nz
         if !self.ltoken.is_empty() {
             // An ltoken bot has no credentials to fall back on, so one transient failure
             // would stop it for good. Retry a few times before giving up.
-            let attempts = if matches!(self.login_method, LoginMethod::Ltoken) {
-                5
-            } else {
-                1
-            };
-            for attempt in 1..=attempts {
+            // An ltoken bot retries without limit while the login server only has transient trouble
+            // (timeout, 502, non-JSON answer), with a growing pause (10s .. 120s). It gives up only when
+            // the server explicitly rejects the token 3 times in a row, or when the bot is removed.
+            let is_ltoken = matches!(self.login_method, LoginMethod::Ltoken);
+            let mut attempt: u32 = 0;
+            let mut rejected: u32 = 0;
+            let mut pause: u64 = 10;
+            loop {
+                attempt += 1;
                 match check_token(&self.ltoken, &login_data, proxy_url) {
                     Ok(new_token) => {
                         self.log_console("[Bot] Token refreshed via check_token".to_string());
@@ -798,12 +804,26 @@ rid|{}\nplatformID|0,1,1\ndeviceVersion|0\ncountry|jp\nhash|{}\nmac|{}\nwk|{}\nz
                         return true;
                     }
                     Err(e) => {
-                        self.log_console(format!(
-                            "[Bot] check_token failed (attempt {attempt}/{attempts}): {e}"
-                        ));
-                        if attempt < attempts {
-                            std::thread::sleep(std::time::Duration::from_secs(10));
+                        let msg = e.to_string();
+                        if msg.starts_with("Token validation failed") {
+                            rejected += 1;
+                        } else {
+                            rejected = 0;
                         }
+                        self.log_console(format!("[Bot] check_token failed (attempt {attempt}): {msg}"));
+                        if !is_ltoken || rejected >= 3 {
+                            break;
+                        }
+                        self.log_console(format!(
+                            "[Bot] Login server not answering properly, trying again in {pause}s."
+                        ));
+                        for _ in 0..pause {
+                            if self.run_stop.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                                return false;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
+                        pause = (pause * 2).min(120);
                     }
                 }
             }
@@ -860,6 +880,7 @@ failing, remove this bot and add it again with Google."
     }
 
     pub fn run(&mut self, stop_flag: Arc<AtomicBool>) {
+        self.run_stop = Some(stop_flag.clone());
         loop {
             if stop_flag.load(Ordering::Relaxed) {
                 self.log_console("[Bot] Stop flag set, exiting.".to_string());

@@ -6,6 +6,12 @@ services:
     volumes:
       - mori-data:/app/data
       - mori-cache:/app/.cache   # auto-updated items.dat + game version, survives container re-creation
+    # Mori prints every packet to stdout; without rotation the log file grows without limit and makes Docker slow.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   mori-data:

@@ -1,25 +1,34 @@
 -- Auto PnB with ONE item: place, break and collect ITEM_ID (numeric ID only).
 -- PnB on the 3 tiles above the bot. Only ITEM_ID is picked up (gems and others are never collected).
--- The bot stands on the smallest ITEM_ID pile (no other player near it) and PnBs there, collecting what falls within
--- the radius. It does not wander: only when its pile is used up it moves to the next smallest free pile.
--- A block that will not break is skipped and retried next pass; the script stops only after MAX_FAILS in a row.
--- Pickaxe REQUIRED. No extra waits: the only delay is the bot's own place_delay. No file functions.
--- This script never drops or trashes anything, so World Lock, Diamond Lock and Blue/Black Gem Lock always stay
--- in the backpack. (If you ever add a drop to it, skip item ids 242, 1796, 7188 and 11550.)
+-- The bot stands on the smallest ITEM_ID pile (no other player near it, free tiles above it) and PnBs there, collecting
+-- what falls within the radius. It does not wander: only when its pile is used up, or another player comes too close,
+-- it moves to the next smallest free pile. Crumbs (piles below MIN_PILE items) are never chosen as a pile.
+-- The script never stops on its own because of errors, lag or disconnects (it pauses and retries). It finishes only when
+-- ITEM_ID is gone from the backpack AND from the ground (less than MIN_PILE left).
+-- Pickaxe REQUIRED (any item named "...pickaxe"). Wear is a TOGGLE, so the script only wears one that is not worn yet.
+-- No extra waits: the only delay is the bot's own place_delay. No file functions. Never calls drop() or trash(), so
+-- World Lock, Diamond Lock and Blue/Black Gem Lock always stay in the backpack. (If you ever add a drop to it,
+-- skip item ids 242, 1796, 7188 and 11550.)
 -- ===== Settings =====
 local ITEM_ID        = 4584   -- place, break and collect this item (change this to PnB another block)
 local TARGETS        = { {-1, -2}, {0, -2}, {1, -2} }   -- {dx, dy} from the bot's tile, dy < 0 = UP (reach 4)
 local MAX_PUNCH      = 30     -- safety limit of punches per block
 local MAX_FAILS      = 5      -- stop only after this many break failures in a row
+local FAIL_PAUSE_S   = 5      -- after MAX_FAILS failures: pause this long (bad connection?) and try again instead of stopping
+local RETRY_MS       = 3000   -- wait between retries (world entry, pickaxe missing)
 local LAG_HITS       = 2      -- extra hits on a just-placed tile that still looks empty (server lag)
 local PLACE_DELAY_MS = 100    -- the bot's own delay after each place/hit
 local COLLECT_TILES  = 5      -- pickup radius in tiles
-local MAX_TRIES      = 2      -- give up on an object after this many pickup attempts
+local MAX_TRIES      = 2      -- give up on an object after this many pickup attempts (reset when the backpack is empty)
 local TARGET_WORLD   = "BOLTZ125P"     -- world name to PnB in (e.g. "ABCD123"); "" = stay in the current world
 local START_ON_SMALLEST_PILE = true   -- before PnB starts, stand on the ITEM_ID pile with the FEWEST items
+local MIN_PILE       = 10     -- a pile needs at least this many items; smaller ones are crumbs and are ignored
 local PLAYER_GAP     = 2      -- a pile is only used when no other player is closer than this many tiles to it
-local OBJ_Y_BIAS     = 8     -- object tile y = floor((pixel y + OBJ_Y_BIAS) / 32) (same calibration as open_ssp)
-local PICKAXE_ID     = 98
+local PLAYER_CHECK_EVERY = 6  -- while PnB runs, look for players near the bot every this many passes
+local PLAYER_PATIENCE = 4     -- a player with a HIGHER net id may stay near this many checks before the bot gives way
+local IDLE_STOP_S    = 10     -- stop after this many seconds without placing, breaking or gaining items
+local NO_EFFECT_PASSES = 12   -- placed blocks that never show up for this many passes = no access, stop
+local OBJ_Y_BIAS     = 8      -- object tile y = floor((pixel y + OBJ_Y_BIAS) / 32) (same calibration as open_ssp)
 local PICKAXE_MSG    = "Enhanced Digging"
 
 -- ===== Setup =====
@@ -34,9 +43,12 @@ if not info then
 end
 print("Item: " .. info.name .. " (" .. ITEM_ID .. ") | place, break, collect within " .. COLLECT_TILES .. " tiles")
 
-if getInventory():findItem(PICKAXE_ID) == 0 then
-  print("No pickaxe (item " .. PICKAXE_ID .. ") in inventory, stopping.")
-  return
+-- world size (read from the world once it is loaded; these are the defaults)
+local W, H = 100, 60
+local function worldSnap()
+  local w = bot:getWorld()
+  if w then W, H = w.x or W, w.y or H end
+  return w
 end
 
 -- ===== World =====
@@ -68,43 +80,58 @@ local function ensureWorld()
   return false
 end
 
-if WORLD ~= "" and not ensureWorld() then
-  print("Could not enter world " .. WORLD .. ", stopping.")
-  return
+while WORLD ~= "" and not ensureWorld() do
+  print("Could not enter world " .. WORLD .. " yet, trying again in " .. RETRY_MS / 1000 .. "s.")
+  sleep(RETRY_MS)
 end
 
 -- ===== Pickaxe =====
+-- The real state is read from the inventory (isActive); the console message only clears the flag when it is taken off.
 local pickaxeOn = false
 addEvent(Event.variantlist, function(vl, net_id)
-  if vl:get(0):getString() == "OnConsoleMessage" then
-    local msg = vl:get(1):getString()
-    if msg:find(PICKAXE_MSG, 1, true) then
-      if msg:find("removed", 1, true) then pickaxeOn = false
-      elseif msg:find("added", 1, true) then pickaxeOn = true end
-    end
-  end
+  pcall(function()
+    if vl:get(0):getString() ~= "OnConsoleMessage" then return end
+    local msg = tostring(vl:get(1):getString() or ""):gsub("`.", "")
+    if msg:find(PICKAXE_MSG, 1, true) and msg:find("removed", 1, true) then pickaxeOn = false end
+  end)
 end)
 
 local function tick() listenEvents(0.02) end
 
+-- Any pickaxe in the backpack will do. Returns its id and whether it is worn right now.
+local function findPickaxe()
+  local first
+  for _, it in ipairs(getInventory():getItems()) do
+    local i = getInfo(it.id)
+    if i and i.name and i.name:lower():find("pickaxe", 1, true) then
+      if it.isActive then return it.id, true end
+      first = first or it.id
+    end
+  end
+  return first, false
+end
+
+-- true when a pickaxe is worn afterwards. Wears only one that is NOT worn (wear toggles), then checks the inventory.
 local function ensurePickaxe()
   tick()
-  if pickaxeOn then return true end
+  local id, worn = findPickaxe()
+  if not id then print("No pickaxe in the backpack.") return false end
+  if worn then pickaxeOn = true return true end
   for attempt = 1, 2 do
-    bot:wear(PICKAXE_ID)
-    for i = 1, 20 do
+    bot:wear(id)
+    for _ = 1, 20 do
       listenEvents(0.25)
-      if pickaxeOn then break end
+      local _, nowWorn = findPickaxe()
+      if nowWorn then pickaxeOn = true print("Pickaxe active") return true end
     end
-    if pickaxeOn then print("Pickaxe active") return true end
     print("No pickaxe confirmation (attempt " .. attempt .. "/2)")
   end
   return false
 end
 
-if not ensurePickaxe() then
-  print("Could not confirm the pickaxe is equipped, stopping. PnB needs the pickaxe.")
-  return
+while not ensurePickaxe() do
+  print("No pickaxe worn yet (PnB needs one), checking again in " .. RETRY_MS / 1000 .. "s.")
+  sleep(RETRY_MS)
 end
 
 -- ===== Helpers =====
@@ -113,8 +140,9 @@ local function botTile()
   return math.floor(me.posx / 32), math.floor(me.posy / 32)
 end
 
+-- Tile reads are bounds-checked: Mori's getTile does not check x, so an x past the edge would read the next row.
 local function tileFg(tx, ty)
-  if tx < 0 or ty < 0 then return nil end
+  if tx < 0 or ty < 0 or tx >= W or ty >= H then return nil end
   local t = getTile(tx, ty)
   return t and t.fg or nil
 end
@@ -124,19 +152,32 @@ local function itemName(id)
   return i and i.name or tostring(id)
 end
 
--- A spot is accepted when NONE of its 3 target tiles holds ITEM_ID (tiles outside the map are unusable).
-local function targetsUsable(x, y)
+-- true when the 3 target tiles above (x, y) are inside the map and each is empty or holds ITEM_ID (breakable by this
+-- script). A foreign block there would never be broken, so a pile below it is useless. w = a world snapshot.
+local function usableAt(w, x, y)
   for _, t in ipairs(TARGETS) do
-    local fg = tileFg(x + t[1], y + t[2])
-    if fg == nil or fg == ITEM_ID then return false end
+    local tx, ty = x + t[1], y + t[2]
+    if tx < 0 or ty < 0 or tx >= W or ty >= H then return false end
+    local tile = w:getTile(tx, ty)
+    local fg = tile and tile.fg
+    if fg == nil or (fg ~= 0 and fg ~= ITEM_ID) then return false end
   end
   return true
 end
 
+-- Total number of ITEM_ID items lying on the ground (all objects, any position).
+local function groundTotal(all)
+  local n = 0
+  for _, o in ipairs(all or {}) do
+    if o.id == ITEM_ID then n = n + (o.count or 1) end
+  end
+  return n
+end
+
 local tried = {}   -- object id -> pickup attempts
-local function itemObjects()
+local function itemObjects(all)
   local list = {}
-  for _, o in ipairs(getObjects()) do
+  for _, o in ipairs(all or getObjects()) do
     if o.id == ITEM_ID and (tried[o.oid] or 0) < MAX_TRIES then
       list[#list + 1] = o
     end
@@ -150,15 +191,15 @@ local function distPx(o, me)
 end
 
 -- Requests pickup of every ITEM_ID object within the radius. Returns the number of requests.
-local function collectInRange()
-  if not getInventory():canCollect(ITEM_ID) then return 0 end
+local function collectInRange(all, inv)
+  if not (inv or getInventory()):canCollect(ITEM_ID) then return 0 end
   local me, n = getLocal(), 0
-  for _, o in ipairs(itemObjects()) do
+  for _, o in ipairs(itemObjects(all)) do
     if distPx(o, me) <= COLLECT_TILES * 32 then
       tried[o.oid] = (tried[o.oid] or 0) + 1
       bot:collectObject(o.oid, COLLECT_TILES)   -- the range argument is in TILES
       n = n + 1
-      tick()
+      -- (no tick: a pickup request does not wait)
     end
   end
   return n
@@ -197,81 +238,109 @@ local function standOn(x, y)
   return false
 end
 
--- Walks onto the pile (tile) of ITEM_ID objects with the fewest items; ties: nearest (same as open_ssp). Piles inside
--- a block, without a walkable way, or that the bot cannot stand on are skipped (logged once).
+-- ===== Other players =====
+-- Returns the other players as { x, y, net } (tile position, net id). Empty list when unreadable.
+local function otherPlayers(w)
+  local list = {}
+  local ok, plist = pcall(function() return w:getPlayers() end)
+  if not ok or not plist then return list end
+  local myNet = getLocal().netid
+  for _, pl in ipairs(plist) do
+    if pl.netid ~= myNet then
+      list[#list + 1] = { x = math.floor(pl.posx / 32), y = math.floor(pl.posy / 32), net = pl.netid }
+    end
+  end
+  return list
+end
+
+-- How many other players are closer than PLAYER_GAP tiles to (x, y), and whether one of them has a LOWER net id
+-- than the bot (that one keeps the spot; the bot gives way, so two bots never swap places at the same moment).
+local function playersNear(others, x, y)
+  local n, lower = 0, false
+  local myNet = getLocal().netid
+  for _, o in ipairs(others) do
+    if math.max(math.abs(o.x - x), math.abs(o.y - y)) < PLAYER_GAP then
+      n = n + 1
+      if o.net < myNet then lower = true end
+    end
+  end
+  return n, lower
+end
+
+-- ===== Piles =====
+-- Walks onto the pile (tile) of ITEM_ID objects with the fewest items (at least MIN_PILE; ties: nearest, same as
+-- open_ssp). A pile is skipped when: it is below MIN_PILE (crumbs), outside the map, inside a block, a player is within
+-- PLAYER_GAP tiles, a foreign block sits in the 3 tiles above it, there is no walkable way, or the bot cannot stand on
+-- it. After arriving the players are checked again. Returns true when the bot stands on a pile.
 local skippedPiles = {}
 local function goToSmallestPile()
+  local w = worldSnap()
+  if not w then print("World not loaded, cannot look for piles.") return false end
   local me = getLocal()
   local piles = {}
   for _, o in ipairs(getObjects()) do
     if o.id == ITEM_ID then
       local tx, ty = math.floor(o.x / 32), math.floor((o.y + OBJ_Y_BIAS) / 32)
-      local key = tx .. "," .. ty
-      local p = piles[key]
-      if not p then
-        local dx, dy = o.x - me.posx, o.y - me.posy
-        p = { x = tx, y = ty, count = 0, d = dx * dx + dy * dy }
-        piles[key] = p
+      if tx >= 0 and ty >= 0 and tx < W and ty < H then
+        local key = tx .. "," .. ty
+        local p = piles[key]
+        if not p then
+          local dx, dy = o.x - me.posx, o.y - me.posy
+          p = { x = tx, y = ty, count = 0, d = dx * dx + dy * dy }
+          piles[key] = p
+        end
+        p.count = p.count + (o.count or 1)
       end
-      p.count = p.count + (o.count or 1)
     end
   end
   local list = {}
-  for _, p in pairs(piles) do list[#list + 1] = p end
+  for _, p in pairs(piles) do
+    if p.count >= MIN_PILE then list[#list + 1] = p end
+  end
   if #list == 0 then
-    print("No pile of " .. info.name .. " on the ground, PnB starts where the bot stands.")
+    print("No pile of at least " .. MIN_PILE .. " x " .. info.name .. " on the ground, PnB stays where the bot stands.")
     return false
   end
   table.sort(list, function(a, b)
     if a.count ~= b.count then return a.count < b.count end
     return a.d < b.d
   end)
-  local w = bot:getWorld()
-  -- tiles other players stand on: a pile with a player on it is not used
-  local others = {}
-  local okP, plist = pcall(function() return w:getPlayers() end)
-  if okP and plist then
-    local myNet = getLocal().netid
-    for _, pl in ipairs(plist) do
-      if pl.netid ~= myNet then
-        others[#others + 1] = { x = math.floor(pl.posx / 32), y = math.floor(pl.posy / 32) }
-      end
-    end
-  end
-  -- true when another player is closer than PLAYER_GAP tiles to the tile (x, y) (the tile itself counts)
-  local function playerNear(x, y)
-    for _, o in ipairs(others) do
-      if math.max(math.abs(o.x - x), math.abs(o.y - y)) < PLAYER_GAP then return true end
-    end
-    return false
-  end
+  local others = otherPlayers(w)
   for _, p in ipairs(list) do
     local key = p.x .. "," .. p.y
-    if playerNear(p.x, p.y) then
+    if skippedPiles[key] then
+      -- already known to be useless
+    elseif playersNear(others, p.x, p.y) > 0 then
       print("Pile at " .. key .. " (" .. p.count .. ") has a player within " .. PLAYER_GAP .. " tiles, trying the next smallest.")
-    elseif not skippedPiles[key] then
+    else
       local t = w:getTile(p.x, p.y)
       if t and t.fg ~= 0 then
         print("Pile at " .. key .. " (" .. p.count .. ") lies inside a block (id " .. t.fg .. "), skipping it.")
+        skippedPiles[key] = true
+      elseif not usableAt(w, p.x, p.y) then
+        print("Pile at " .. key .. " (" .. p.count .. ") has a foreign block or the map edge in its 3 target tiles, skipping it.")
         skippedPiles[key] = true
       elseif not reachable(p.x, p.y) then
         print("Pile at " .. key .. " (" .. p.count .. ") has no walkable way to it, skipping it.")
         skippedPiles[key] = true
       else
         print("Smallest pile: " .. p.count .. " x " .. info.name .. " at " .. key .. " (of " .. #list .. " piles)")
-        if standOn(p.x, p.y) then return true end
-        local bx, by = botTile()
-        print("Could not stand on the pile at " .. key .. " (bot at " .. bx .. "," .. by .. "), skipping it.")
-        skippedPiles[key] = true
+        if standOn(p.x, p.y) then
+          -- the walk took a while: a player may have taken the spot in the meantime
+          local w2 = worldSnap()
+          if not w2 or playersNear(otherPlayers(w2), p.x, p.y) == 0 then return true end
+          print("A player arrived at the pile " .. key .. " meanwhile, trying the next one.")
+        else
+          local bx, by = botTile()
+          print("Could not stand on the pile at " .. key .. " (bot at " .. bx .. "," .. by .. "), skipping it.")
+          skippedPiles[key] = true
+        end
       end
     end
   end
-  print("No usable pile found, PnB starts where the bot stands.")
+  print("No usable pile found, PnB stays where the bot stands.")
   return false
 end
-
-local homeX, homeY   -- tile of the pile the bot is standing on (where PnB happens)
-local nextPileCheck = 0
 
 -- Hits until the block on (tx, ty) is gone.
 local function breakBlock(t, tx, ty)
@@ -283,7 +352,7 @@ local function breakBlock(t, tx, ty)
     end
     bot:hit(t[1], t[2])
     punches = punches + 1
-    tick()
+    -- (no tick here: bot.place_delay already waits after each hit)
     fg = tileFg(tx, ty)
   end
   if fg and fg ~= 0 then
@@ -296,35 +365,107 @@ end
 -- ===== Main loop =====
 local justPlaced, warnedTile = {}, {}
 local placed, broken, collected = 0, 0, 0
-local pass, idlePasses, noEffect, warned, stop = 0, 0, 0, false, nil
-local fails = 0
-local hx, hy   -- current PnB spot
+local pass, noEffect, warned, stop = 0, 0, false, nil
+local idleMs, lastHave = 0, 0
+local fails, pauses = 0, 0
+local hx, hy          -- current PnB spot
+local homeX, homeY     -- tile of the pile the bot is standing on (where PnB happens)
+local nextPileCheck = 0
+local nearCount = 0    -- checks in a row with a higher-id player near the bot
+local lastTriedReset = 0
+local disrupted = false  -- true while offline / out of the target world; cleared (with a state reset) once back
+
+-- Moves to another pile (or stays) and makes the bot's own bookkeeping match where it REALLY is afterwards.
+local function relocate(reason)
+  print(reason)
+  local moved = goToSmallestPile()
+  hx, hy = botTile()
+  homeX, homeY = hx, hy
+  justPlaced, warnedTile = {}, {}
+  nearCount, idleMs = 0, 0
+  if moved then print("New PnB spot: " .. hx .. "," .. hy) else nextPileCheck = pass + 25 end
+  return moved
+end
 
 while not stop do
-  if WORLD ~= "" and bot.status == "in_game" and not bot:isInWorld(WORLD) then
-    -- kicked out / reconnected into the lobby: go back to the target world and a fresh PnB spot
-    if ensureWorld() then
-      hx, hy = nil, nil
-      justPlaced, warnedTile = {}, {}
-      pickaxeOn = false
-      ensurePickaxe()
-    else
-      stop = "Could not return to world " .. WORLD .. ", stopping."
+  if bot.status ~= "in_game" then
+    -- offline / reconnecting (Mori's auto-reconnect brings the bot back): just wait, never stop
+    if not disrupted then print("Connection lost, waiting to resume PnB...") disrupted = true end
+    sleep(1000)
+  elseif WORLD ~= "" and not bot:isInWorld(WORLD) then
+    -- kicked out / reconnected into the lobby: go back to the target world, keep trying until it works
+    if not disrupted then print("Left world " .. WORLD .. ", going back...") disrupted = true end
+    if not ensureWorld() then
+      print("Could not enter world " .. WORLD .. " yet, trying again in " .. RETRY_MS / 1000 .. "s.")
+      sleep(RETRY_MS)
     end
-  elseif not bot:isInWorld() then
+  elseif not bot:isInWorld() or not worldSnap() then
     if not warned then print("Waiting to be in a world...") warned = true end
-    sleep(2000)
+    disrupted = true
+    sleep(1000)
   else
     warned = false
+    if disrupted then
+      -- back to normal: forget everything that only made sense before the interruption and carry on PnB-ing.
+      -- The PnB spot (hx,hy) is kept: the bot walks back to it below (or picks another pile if that fails).
+      disrupted = false
+      justPlaced, warnedTile = {}, {}
+      skippedPiles, tried = {}, {}
+      lastTriedReset, nearCount, idleMs, nextPileCheck = pass, 0, 0, 0
+      fails, noEffect = 0, 0
+      pickaxeOn = false
+      local okPick = false
+      for _ = 1, 10 do
+        if ensurePickaxe() then okPick = true break end
+        sleep(1000)   -- the inventory may not be loaded yet right after rejoining
+      end
+      if okPick then
+        print("Back in the world, resuming PnB.")
+      else
+        print("Back in the world, but no pickaxe found yet; will keep checking.")
+      end
+      lastHave = getInventory():findItem(ITEM_ID)
+    end
     if not hx then
       if START_ON_SMALLEST_PILE then goToSmallestPile() end
       hx, hy = botTile()
       homeX, homeY = hx, hy
+      lastHave = getInventory():findItem(ITEM_ID)
       print("PnB spot: " .. hx .. "," .. hy)
     end
     pass = pass + 1
+    tick()   -- the only event poll per pass (pickaxe messages etc.); the actions below already wait for themselves
     local bx, by = botTile()
     local brokeNow, placedNow = 0, 0
+    local haveNow = 0
+
+    -- The bot is no longer on its PnB spot although the script did not move it (server teleport / respawn / kick and
+    -- rejoin): walk back to the spot instead of PnB-ing from wherever it ended up (e.g. beside the white door).
+    if hx and (bx ~= hx or by ~= hy) then
+      print("Bot was moved from " .. hx .. "," .. hy .. " to " .. bx .. "," .. by .. " (server teleport or rejoin), going back.")
+      if not standOn(hx, hy) then
+        relocate("Could not get back to the PnB spot " .. hx .. "," .. hy .. ", picking another pile.")
+      end
+      bx, by = botTile()
+    end
+
+    -- 0. Another player too close? A LOWER net id keeps the spot and the bot gives way; a higher one may stay for
+    -- PLAYER_PATIENCE checks before the bot gives way anyway.
+    if START_ON_SMALLEST_PILE and pass % PLAYER_CHECK_EVERY == 0 then
+      local w = worldSnap()
+      if w then
+        local n, lower = playersNear(otherPlayers(w), bx, by)
+        if n > 0 then
+          nearCount = nearCount + 1
+          if lower or nearCount >= PLAYER_PATIENCE then
+            relocate("A player is within " .. PLAYER_GAP .. " tiles of the bot, moving to another pile.")
+            bx, by = botTile()
+          end
+        else
+          nearCount = 0
+        end
+      end
+    end
 
     -- 1. BREAK tile 1 until gone, then tile 2, then tile 3
     for i, t in ipairs(TARGETS) do
@@ -335,30 +476,38 @@ while not stop do
       if fg == 0 and justPlaced[i] then
         for _ = 1, LAG_HITS do
           if not pickaxeOn and not ensurePickaxe() then
-            stop = "Pickaxe ran out and could not be re-applied, stopping."
+            print("Pickaxe missing, waiting " .. RETRY_MS / 1000 .. "s.")
+            sleep(RETRY_MS)
             break
           end
           bot:hit(t[1], t[2])
-          tick()
+          -- (no tick: the hit itself already waits)
           fg = tileFg(tx, ty)
           if fg ~= 0 then break end
         end
-        if stop then break end
       end
       justPlaced[i] = nil
 
       if fg == ITEM_ID then
         local ok, reason = breakBlock(t, tx, ty)
         if not ok then
-          if reason:find("Pickaxe", 1, true) then stop = reason break end   -- no pickaxe: really stop
+          if reason:find("Pickaxe", 1, true) then
+            print("Pickaxe missing, waiting " .. RETRY_MS / 1000 .. "s.")   -- never stop: it may be back after a rejoin
+            sleep(RETRY_MS)
+            break
+          end
           fails = fails + 1
           print(reason .. " (" .. fails .. "/" .. MAX_FAILS .. ", skipping, will retry)")
           if fails >= MAX_FAILS then
-            stop = "Blocks keep failing to break (" .. fails .. " in a row), stopping."
+            -- usually a bad connection (hits never reach the server): pause, then try again instead of stopping
+            pauses = pauses + 1
+            print("Blocks keep failing, pausing " .. FAIL_PAUSE_S .. "s (pause " .. pauses .. ")...")
+            sleep(FAIL_PAUSE_S * 1000)
+            fails = 0
             break
           end
         else
-          fails = 0
+          fails, pauses = 0, 0
           broken = broken + 1
           brokeNow = brokeNow + 1
         end
@@ -370,27 +519,29 @@ while not stop do
 
     if not stop then
       -- 2. COLLECT ITEM_ID only (radius around the pile the bot stands on). The bot stays on its pile; only when that
-      -- pile is used up (nothing left to collect on its tile) it moves to the next smallest pile.
-      -- backpack empty: what is still lying on the ground (the backpack holds only 200 per item) may be picked up again
-      if getInventory():findItem(ITEM_ID) <= 0 then tried = {} end
-      collected = collected + collectInRange()
-      if START_ON_SMALLEST_PILE and pass >= nextPileCheck then
-        local left = 0   -- ALL ITEM_ID objects on the pile tile, whatever the pickup attempts
-        for _, o in ipairs(getObjects()) do
-          if o.id == ITEM_ID and math.floor(o.x / 32) == homeX and math.floor((o.y + OBJ_Y_BIAS) / 32) == homeY then
-            left = left + 1
+      -- pile is used up (nothing left on or beside its tile AND nothing left in the backpack) it moves on.
+      -- ONE inventory read and ONE object read per pass (every call is a ~10 ms request to the bot thread)
+      local inv = getInventory()
+      local have = inv:findItem(ITEM_ID)
+      haveNow = have
+      local objs = getObjects()
+      -- backpack empty: what is still lying on the ground (the backpack holds only 200 per item) may be tried again,
+      -- but not on every pass, so an object the server refuses does not keep the bot busy forever
+      if have <= 0 and pass - lastTriedReset >= 8 then tried = {} lastTriedReset = pass end
+      collected = collected + collectInRange(objs, inv)
+      if START_ON_SMALLEST_PILE and pass >= nextPileCheck and have <= 0 then
+        local left = 0   -- ALL ITEM_ID objects on the pile tile or beside it (drops land next to it), any attempts
+        for _, o in ipairs(objs) do
+          if o.id == ITEM_ID then
+            local ox, oy = math.floor(o.x / 32), math.floor((o.y + OBJ_Y_BIAS) / 32)
+            if math.abs(ox - homeX) <= 1 and math.abs(oy - homeY) <= 1 then left = left + (o.count or 1) end
           end
         end
-        -- used up = nothing left on its tile AND nothing left in the backpack to place (picking the pile up is not "used")
-        if left == 0 and getInventory():findItem(ITEM_ID) <= 0 then
-          print("Pile at " .. homeX .. "," .. homeY .. " is used up, looking for the next smallest pile.")
-          if goToSmallestPile() then
-            hx, hy = botTile()
-            homeX, homeY = hx, hy
-            justPlaced, warnedTile = {}, {}
-            print("New PnB spot: " .. hx .. "," .. hy)
+        if left == 0 then
+          if groundTotal(objs) < MIN_PILE then
+            stop = "Finished: no " .. info.name .. " left in the backpack or on the ground (" .. groundTotal(objs) .. " crumbs)."
           else
-            nextPileCheck = pass + 25   -- nothing usable now: keep PnB here and look again later
+            relocate("Pile at " .. homeX .. "," .. homeY .. " is used up, looking for the next smallest pile.")
           end
         end
       end
@@ -399,7 +550,7 @@ while not stop do
     if not stop then
       -- 3. PLACE on all empty target tiles, back to back
       bx, by = botTile()
-      local have = getInventory():findItem(ITEM_ID)
+      local have = haveNow   -- count read at the start of step 2 (no extra request)
       for i, t in ipairs(TARGETS) do
         if have <= 0 then break end
         if tileFg(bx + t[1], by + t[2]) == 0 then
@@ -408,23 +559,39 @@ while not stop do
           justPlaced[i] = true
           placed = placed + 1
           placedNow = placedNow + 1
-          tick()
+          -- (no tick: the place itself already waits)
         end
       end
 
-      if brokeNow == 0 and placedNow == 0 then
-        idlePasses = idlePasses + 1
+      -- idle = nothing placed, nothing broken and no item gained; measured in time, so server lag cannot stop the
+      -- script while pickups are still on their way
+      local nowHave = haveNow
+      if brokeNow == 0 and placedNow == 0 and nowHave <= lastHave then
         sleep(100)
-        if idlePasses >= 5 then
-          stop = "Nothing to do: out of item " .. ITEM_ID .. " or no usable target tile, stopping."
+        idleMs = idleMs + 100
+        if idleMs >= IDLE_STOP_S * 1000 then
+          -- nothing happened for a while: finished only when the backpack AND the ground are out of the item,
+          -- otherwise look for another pile (this one may be unusable) and keep going
+          if nowHave <= 0 and groundTotal(getObjects()) < MIN_PILE then
+            stop = "Finished: no " .. info.name .. " left in the backpack or on the ground."
+          else
+            idleMs = 0
+            if START_ON_SMALLEST_PILE then
+              relocate("Nothing to do for " .. IDLE_STOP_S .. "s here, looking for another pile.")
+            end
+          end
         end
       else
-        idlePasses = 0
+        idleMs = 0
       end
+      lastHave = nowHave
       if placedNow > 0 and brokeNow == 0 then
         noEffect = noEffect + 1
-        if noEffect >= 5 then
-          stop = "Placed blocks never appear. No access here or the server rejects them. Check [Bubble] messages."
+        if noEffect >= NO_EFFECT_PASSES then
+          -- no access here / server rejects placing: never stop, pause and try again (maybe lag or a bad connection)
+          print("Placed blocks do not appear (no access or lag?). Check [Bubble] messages. Pausing " .. FAIL_PAUSE_S .. "s.")
+          sleep(FAIL_PAUSE_S * 1000)
+          noEffect = 0
         end
       else
         noEffect = 0

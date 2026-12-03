@@ -11,6 +11,21 @@ use crate::script_channel::{ScriptRequest as Req, ScriptReply as Rep};
 use crate::protocol::variant::Variant;
 use crate::world::{TileFlags, TileType, World};
 
+// Snapshots (world, inventory) are small Lua userdata but hold large Rust allocations the Lua GC cannot see, so a
+// script that polls them in a loop piles up garbage. Force a full collection every few snapshots.
+fn gc_pressure(lua: &Lua) {
+    thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    N.with(|n| {
+        let v = n.get() + 1;
+        if v >= 40 {
+            n.set(0);
+            let _ = lua.gc_collect();
+        } else {
+            n.set(v);
+        }
+    });
+}
+
 use super::http::register_http_client;
 use super::webhook::register_webhook;
 use super::types::{
@@ -225,7 +240,8 @@ impl LuaUserData for BotProxy {
 
     fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
         // ── Getters ────────────────────────────────────────────────────────────
-        methods.add_method("getWorld", |_, p, ()| {
+        methods.add_method("getWorld", |lua, p, ()| {
+            gc_pressure(lua);
             match p.request(Req::GetWorld) {
                 Rep::World(Some(snap)) => Ok(Some(LuaWorld {
                     world:         snap.world,
@@ -239,7 +255,8 @@ impl LuaUserData for BotProxy {
             }
         });
 
-        methods.add_method("getInventory", |_, p, ()| {
+        methods.add_method("getInventory", |lua, p, ()| {
+            gc_pressure(lua);
             match p.request(Req::GetInventory) {
                 Rep::Inventory(inv) => Ok(LuaInventory(inv)),
                 _                   => Ok(LuaInventory(crate::inventory::Inventory::default())),
