@@ -1,0 +1,39 @@
+-- Diagnostic only (changes nothing, no trash/drop/place). Lists the ITEM_ID piles exactly like auto_trash.txt computes
+-- them, so a wrong pile position can be found. Run it in the world, then paste the output.
+local ITEM_ID     = 3004
+local OBJ_Y_BIAS  = 8
+local SHOW        = 12     -- how many piles to list (smallest first)
+
+local bot = getBot()
+local w = bot:getWorld()
+local me = getLocal()
+print("Bot pixel pos " .. math.floor(me.posx) .. "," .. math.floor(me.posy) .. " = tile " ..
+  math.floor(me.posx / 32) .. "," .. math.floor(me.posy / 32) .. " | world size " .. tostring(w and w.x) .. "x" .. tostring(w and w.y))
+
+local objs = getObjects()
+local piles, total, nobj = {}, 0, 0
+for _, o in ipairs(objs) do
+  if o.id == ITEM_ID then
+    nobj = nobj + 1
+    total = total + (o.count or 1)
+    local tx, ty = math.floor(o.x / 32), math.floor((o.y + OBJ_Y_BIAS) / 32)
+    local key = tx .. "," .. ty
+    local p = piles[key]
+    if not p then p = { key = key, tx = tx, ty = ty, count = 0, n = 0, rx = o.x, ry = o.y } piles[key] = p end
+    p.count = p.count + (o.count or 1)
+    p.n = p.n + 1
+  end
+end
+print("Objects of item " .. ITEM_ID .. ": " .. nobj .. " (total " .. total .. " items) in " .. (function()
+  local c = 0 for _ in pairs(piles) do c = c + 1 end return c end)() .. " tiles")
+
+local list = {}
+for _, p in pairs(piles) do list[#list + 1] = p end
+table.sort(list, function(a, b) return a.count < b.count end)
+for i = 1, math.min(SHOW, #list) do
+  local p = list[i]
+  local t = w and w:getTile(p.tx, p.ty)
+  print(string.format("#%d tile %s  items %d  objects %d  raw pixel of first object %d,%d  fg on tile %s",
+    i, p.key, p.count, p.n, math.floor(p.rx), math.floor(p.ry), tostring(t and t.fg)))
+end
+print("Probe done.")

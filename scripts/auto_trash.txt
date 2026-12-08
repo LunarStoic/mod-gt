@@ -1,0 +1,623 @@
+-- Auto TRASH of ONE item (numeric ITEM_ID). Built from pnb.txt: same world entry, same pile choice, same stay-on-pile
+-- logic. The only difference: instead of place + break it TRASHES TRASH_AMOUNT (200) as soon as the backpack holds that many.
+-- The bot enters TARGET_WORLD, walks onto the ITEM_ID pile with the FEWEST items (no block on it, no other player near it),
+-- picks up what lies within COLLECT_TILES and trashes 200 at a time. When its pile is used up, or another player comes
+-- too close, it moves to the next smallest free pile. Crumbs (piles below MIN_PILE) are never chosen.
+-- It never stops because of errors, lag or disconnects (it waits and resumes). It finishes when no pile is left on the
+-- ground (the rest in the backpack is trashed too), or when the game reports that gems are cut (see below).
+-- SAFETY: trash() is used ONLY for ITEM_ID. The script refuses to run when ITEM_ID is World Lock (242), Diamond Lock (1796),
+-- Blue Gem Lock (7188), Black Gem Lock (11550), a pickaxe, or anything wearable (clothing_type ~= 0 or action_type 20),
+-- and it never trashes an item that is currently worn. No file functions.
+-- ToS note: automating a third-party client can get the account banned; use a secondary account only.
+-- ===== Settings =====
+local ITEM_ID        = 3004          -- numeric id of the item to trash (check the name printed at the start!)
+local TRASH_AMOUNT   = 200           -- trash exactly this many at once, as soon as the backpack holds that many
+local TRASH_LEFTOVER = true          -- at the very end also trash what is left (< TRASH_AMOUNT) in the backpack
+local TARGET_WORLD   = "NDIFB7"      -- world name to work in; "" = stay in the current world
+local RETRY_MS       = 3000          -- wait between retries (world entry)
+local COLLECT_TILES  = 5             -- pickup radius in tiles
+local MAX_TRIES      = 2             -- give up on an object after this many pickup attempts (reset when backpack is low)
+local MIN_PILE       = 10            -- a pile needs at least this many items; smaller ones are crumbs and are ignored
+local PLAYER_GAP     = 2             -- a pile is only used when no other player is closer than this many tiles to it
+local PLAYER_CHECK_EVERY = 6         -- look for players near the bot every this many passes
+local PLAYER_PATIENCE = 4            -- a player with a HIGHER net id may stay near this many checks before the bot gives way
+local IDLE_STOP_S    = 10            -- nothing picked up / trashed for this many seconds = look for another pile / finish
+local FAIL_PAUSE_S   = 5             -- pause after a trash that was not confirmed
+local OBJ_Y_BIAS     = 8             -- object tile y = floor((pixel y + OBJ_Y_BIAS) / 32) (same calibration as pnb/open_ssp)
+local REQUIRE_FREE_ABOVE = true      -- like pnb: skip piles with a block in the 3 tiles above (set false to ignore that)
+local TARGETS        = { {-1, -2}, {0, -2}, {1, -2} }   -- the 3 tiles above the bot that must be free (only used for the check above)
+local LOCK_IDS       = { [242] = true, [1796] = true, [7188] = true, [11550] = true }
+
+-- ===== Setup =====
+local bot = getBot()
+bot:setAutoCollect(false)     -- built-in auto-collect cannot filter by item
+
+local info = getInfo(ITEM_ID)
+if not info then
+  print("Item ID " .. tostring(ITEM_ID) .. " does not exist, stopping.")
+  return
+end
+local nameLower = (info.name or ""):lower()
+if LOCK_IDS[ITEM_ID] then print("REFUSED: item " .. ITEM_ID .. " is a lock, never trashed.") return end
+if nameLower:find("pickaxe", 1, true) or nameLower:find("lock", 1, true) then
+  print("REFUSED: '" .. info.name .. "' looks like a pickaxe or a lock, never trashed.") return
+end
+if (info.clothing_type and info.clothing_type ~= 0) or info.action_type == 20 then
+  print("REFUSED: '" .. info.name .. "' is wearable, never trashed.") return
+end
+print("Item: " .. info.name .. " (" .. ITEM_ID .. ") | trash " .. TRASH_AMOUNT .. " at a time, collect within " .. COLLECT_TILES .. " tiles")
+
+-- world size (read from the world once it is loaded; these are the defaults)
+local W, H = 100, 60
+local function worldSnap()
+  local w = bot:getWorld()
+  if w then W, H = w.x or W, w.y or H end
+  return w
+end
+
+-- ===== World =====
+local WORLD = TARGET_WORLD:upper()
+-- Makes sure the bot is in TARGET_WORLD (warps if not). Returns true when it is in the right world.
+local function ensureWorld()
+  if WORLD == "" then return bot:isInWorld() end
+  if bot.status == "in_game" and bot:isInWorld(WORLD) then return true end
+  for attempt = 1, 3 do
+    if bot.status ~= "in_game" then
+      -- offline / reconnecting: wait for auto-reconnect
+      for _ = 1, 60 do
+        if bot.status == "in_game" then break end
+        sleep(1000)
+      end
+    end
+    if bot.status == "in_game" then
+      print("Entering world " .. WORLD .. " (attempt " .. attempt .. "/3)")
+      bot:warp(WORLD)
+      for _ = 1, 20 do
+        sleep(1000)
+        if bot.status == "in_game" and bot:isInWorld(WORLD) then
+          print("In world " .. WORLD)
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+while WORLD ~= "" and not ensureWorld() do
+  print("Could not enter world " .. WORLD .. " yet, trying again in " .. RETRY_MS / 1000 .. "s.")
+  sleep(RETRY_MS)
+end
+
+-- ===== Gems cut (Malady) =====
+-- When the game says "you got only N gems instead of M" (or reports the "Gems Cut" malady), the script finishes at once.
+local gemsCutMsg = nil
+local gemsEarnedMsg = nil   -- gems from the last "... recycled, N gems earned." console message
+addEvent(Event.variantlist, function(vl, net_id)
+  pcall(function()
+    if vl:get(0):getString() ~= "OnConsoleMessage" then return end
+    local msg = tostring(vl:get(1):getString() or ""):gsub("`.", "")
+    local low = msg:lower()
+    -- "200 Fish Tank recycled, 1104 gems earned." -> remember the number for the "Gems earned" log line
+    local earned = low:gsub(",", ""):match("recycled%D*(%d+)%s*gems earned")
+    if earned then gemsEarnedMsg = tonumber(earned) end
+    if low:find("gems instead of", 1, true) or (low:find("malady", 1, true) and low:find("gems cut", 1, true)) then
+      gemsCutMsg = msg
+    end
+  end)
+end)
+
+local function tick() listenEvents(0.02) end
+
+-- ===== Active effects (read from the bot's own wrench dialog) =====
+-- The game lists them in the dialog you get when you wrench yourself ("Active effects:" + one icon line per effect).
+-- If one of them is "gems cut" (the malady) the script finishes. The dialog is read at the start and every
+-- CHECK_EFFECTS_EVERY trashes (0 = only at the start).
+local CHECK_EFFECTS_EVERY = 10
+local profileDialog = nil
+addEvent(Event.variantlist, function(vl, net_id)
+  pcall(function()
+    if vl:get(0):getString() ~= "OnDialogRequest" then return end
+    local text = tostring(vl:get(1):getString() or "")
+    if text:find("Active effects", 1, true) then profileDialog = text end
+  end)
+end)
+
+local lastEffects = nil
+-- Wrenches the bot itself, prints the active effects when they changed and returns the list (or nil when unreadable).
+local function checkEffects()
+  profileDialog = nil
+  bot:wrenchPlayer(getLocal().netid)
+  for _ = 1, 15 do
+    listenEvents(0.2)
+    if profileDialog then break end
+  end
+  if not profileDialog then print("Could not read the active effects (no dialog arrived).") return nil end
+  local effects, inList = {}, false
+  for line in (profileDialog .. "\n"):gmatch("(.-)\r?\n") do
+    if line:find("Active effects", 1, true) then
+      inList = true
+    elseif inList then
+      local name = line:match("^add_label_with_icon|[^|]*|(.-)|")
+      if name then effects[#effects + 1] = (name:gsub("`.", "")) else
+        if line:find("add_spacer", 1, true) or line:find("add_textbox", 1, true) then break end
+      end
+    end
+  end
+  for _, e in ipairs(effects) do
+    if e:lower():find("gems? cut") then gemsCutMsg = "active effect: " .. e end
+  end
+  return effects
+end
+
+-- ===== Helpers =====
+local function botTile()
+  local me = getLocal()
+  return math.floor(me.posx / 32), math.floor(me.posy / 32)
+end
+
+local function itemName(id)
+  local i = getInfo(id)
+  return i and i.name or tostring(id)
+end
+
+-- true when the 3 target tiles above (x, y) are inside the map and hold no foreign block (same check as pnb).
+local function usableAt(w, x, y)
+  if not REQUIRE_FREE_ABOVE then return true end
+  for _, t in ipairs(TARGETS) do
+    local tx, ty = x + t[1], y + t[2]
+    if tx < 0 or ty < 0 or tx >= W or ty >= H then return false end
+    local tile = w:getTile(tx, ty)
+    local fg = tile and tile.fg
+    if fg == nil or (fg ~= 0 and fg ~= ITEM_ID) then return false end
+  end
+  return true
+end
+
+-- Total number of ITEM_ID items lying on the ground (all objects, any position).
+local function groundTotal(all)
+  local n = 0
+  for _, o in ipairs(all or {}) do
+    if o.id == ITEM_ID then n = n + (o.count or 1) end
+  end
+  return n
+end
+
+local tried = {}   -- object id -> pickup attempts
+local function itemObjects(all)
+  local list = {}
+  for _, o in ipairs(all or getObjects()) do
+    if o.id == ITEM_ID and (tried[o.oid] or 0) < MAX_TRIES then
+      list[#list + 1] = o
+    end
+  end
+  return list
+end
+
+local function distPx(o, me)
+  local dx, dy = o.x - me.posx, o.y - me.posy
+  return math.sqrt(dx * dx + dy * dy)
+end
+
+-- Requests pickup of every ITEM_ID object within the radius. Returns the number of requests.
+local function collectInRange(all, inv)
+  if not (inv or getInventory()):canCollect(ITEM_ID) then return 0 end
+  local me, n = getLocal(), 0
+  for _, o in ipairs(itemObjects(all)) do
+    if distPx(o, me) <= COLLECT_TILES * 32 then
+      tried[o.oid] = (tried[o.oid] or 0) + 1
+      bot:collectObject(o.oid, COLLECT_TILES)   -- the range argument is in TILES
+      n = n + 1
+    end
+  end
+  return n
+end
+
+-- Walks to (x, y); true if the bot ended up within 1 tile of it.
+local function goTo(x, y)
+  bot:findPath(x, y)   -- blocks until arrival
+  tick()
+  local bx, by = botTile()
+  return math.abs(bx - x) <= 1 and math.abs(by - y) <= 1
+end
+
+-- true when there is a walkable way from the bot to (x, y) (or the bot is there already)
+local function reachable(x, y)
+  local bx, by = botTile()
+  if bx == x and by == y then return true end
+  local ok, path = pcall(function() return bot:getPath(x, y) end)
+  return ok and path ~= nil and #path > 0
+end
+
+-- Stands EXACTLY on tile (x, y): walks there, and when the path ends one tile short the last tile is stepped directly.
+local function standOn(x, y)
+  for attempt = 1, 3 do
+    goTo(x, y)
+    local bx, by = botTile()
+    if bx == x and by == y then return true end
+    if math.abs(bx - x) + math.abs(by - y) <= 2 then
+      bot:moveTile(x, y)                             -- the last step, straight onto the tile
+      listenEvents(0.3)
+      bx, by = botTile()
+      if bx == x and by == y then return true end
+    end
+    sleep(1000)
+  end
+  return false
+end
+
+-- ===== Other players =====
+-- Returns the other players as { x, y, net } (tile position, net id). Empty list when unreadable.
+local function otherPlayers(w)
+  local list = {}
+  local ok, plist = pcall(function() return w:getPlayers() end)
+  if not ok or not plist then return list end
+  local myNet = getLocal().netid
+  for _, pl in ipairs(plist) do
+    if pl.netid ~= myNet then
+      list[#list + 1] = { x = math.floor(pl.posx / 32), y = math.floor(pl.posy / 32), net = pl.netid }
+    end
+  end
+  return list
+end
+
+-- How many other players are closer than PLAYER_GAP tiles to (x, y), and whether one of them has a LOWER net id
+-- than the bot (that one keeps the spot; the bot gives way, so two bots never swap places at the same moment).
+local function playersNear(others, x, y)
+  local n, lower = 0, false
+  local myNet = getLocal().netid
+  for _, o in ipairs(others) do
+    if math.max(math.abs(o.x - x), math.abs(o.y - y)) < PLAYER_GAP then
+      n = n + 1
+      if o.net < myNet then lower = true end
+    end
+  end
+  return n, lower
+end
+
+-- ===== Piles =====
+-- Walks onto the pile (tile) of ITEM_ID objects with the fewest items (at least MIN_PILE; ties: nearest, same as
+-- pnb). A pile is skipped when: it is below MIN_PILE (crumbs), outside the map, inside a block, a player is within
+-- PLAYER_GAP tiles, a foreign block sits in the 3 tiles above it, there is no walkable way, or the bot cannot stand on
+-- it. After arriving the players are checked again. Returns true when the bot stands on a pile.
+local skippedPiles = {}
+local function goToSmallestPile()
+  local w = worldSnap()
+  if not w then print("World not loaded, cannot look for piles.") return false end
+  local me = getLocal()
+  local piles = {}
+  for _, o in ipairs(getObjects()) do
+    if o.id == ITEM_ID then
+      local tx, ty = math.floor(o.x / 32), math.floor((o.y + OBJ_Y_BIAS) / 32)
+      if tx >= 0 and ty >= 0 and tx < W and ty < H then
+        local key = tx .. "," .. ty
+        local p = piles[key]
+        if not p then
+          local dx, dy = o.x - me.posx, o.y - me.posy
+          p = { x = tx, y = ty, count = 0, d = dx * dx + dy * dy }
+          piles[key] = p
+        end
+        p.count = p.count + (o.count or 1)
+      end
+    end
+  end
+  local list = {}
+  for _, p in pairs(piles) do
+    if p.count >= MIN_PILE then list[#list + 1] = p end
+  end
+  if #list == 0 then
+    print("No pile of at least " .. MIN_PILE .. " x " .. info.name .. " on the ground.")
+    return false
+  end
+  table.sort(list, function(a, b)
+    if a.count ~= b.count then return a.count < b.count end
+    return a.d < b.d
+  end)
+  local others = otherPlayers(w)
+  for _, p in ipairs(list) do
+    local key = p.x .. "," .. p.y
+    if skippedPiles[key] then
+      -- already known to be useless
+    elseif playersNear(others, p.x, p.y) > 0 then
+      print("Pile at " .. key .. " (" .. p.count .. ") has a player within " .. PLAYER_GAP .. " tiles, trying the next smallest.")
+    else
+      local t = w:getTile(p.x, p.y)
+      if t and t.fg ~= 0 then
+        print("Pile at " .. key .. " (" .. p.count .. ") lies inside a block (id " .. t.fg .. "), skipping it.")
+        skippedPiles[key] = true
+      elseif not usableAt(w, p.x, p.y) then
+        print("Pile at " .. key .. " (" .. p.count .. ") has a foreign block or the map edge in its 3 tiles above, skipping it.")
+        skippedPiles[key] = true
+      elseif not reachable(p.x, p.y) then
+        print("Pile at " .. key .. " (" .. p.count .. ") has no walkable way to it, skipping it.")
+        skippedPiles[key] = true
+      else
+        print("Smallest pile: " .. p.count .. " x " .. info.name .. " at " .. key .. " (of " .. #list .. " piles)")
+        if standOn(p.x, p.y) then
+          -- the walk took a while: a player may have taken the spot in the meantime
+          local w2 = worldSnap()
+          -- verify with fresh data that items REALLY lie on/next to the tile the bot stands on
+          local bx, by = botTile()
+          local near = 0
+          for _, o in ipairs(getObjects()) do
+            if o.id == ITEM_ID then
+              local ox, oy = math.floor(o.x / 32), math.floor((o.y + OBJ_Y_BIAS) / 32)
+              if math.abs(ox - bx) <= 1 and math.abs(oy - by) <= 1 then near = near + (o.count or 1) end
+            end
+          end
+          if near == 0 then
+            print("Bot stands at " .. bx .. "," .. by .. " but there is NO " .. info.name .. " on/next to this tile (expected "
+              .. p.count .. " at " .. key .. "). Skipping this pile. Run pile_probe.txt and send the output.")
+            skippedPiles[key] = true
+          elseif not w2 or playersNear(otherPlayers(w2), p.x, p.y) == 0 then
+            print("Standing at " .. bx .. "," .. by .. " with " .. near .. " items on/next to this tile")
+            return true
+          else
+            print("A player arrived at the pile " .. key .. " meanwhile, trying the next one.")
+          end
+        else
+          local bx, by = botTile()
+          print("Could not stand on the pile at " .. key .. " (bot at " .. bx .. "," .. by .. "), skipping it.")
+          skippedPiles[key] = true
+        end
+      end
+    end
+  end
+  print("No usable pile found.")
+  return false
+end
+
+-- ===== Trash =====
+-- Is the item currently worn? (never trash a worn item)
+local function isWorn()
+  for _, it in ipairs(getInventory():getItems()) do
+    if it.id == ITEM_ID and it.isActive then return true end
+  end
+  return false
+end
+
+-- Trashes `amount` of ITEM_ID with bot:trash (asks the server for the trash dialog, then answers it) and waits until the
+-- backpack count really drops. Returns true when it did.
+local trashed, gemsTotal = 0, 0
+local function trashNow(amount)
+  if amount <= 0 then return false end
+  if gemsCutMsg then return false end   -- gems are cut: never trash again
+  if isWorn() then print("The item is worn right now, not trashing it.") return false end
+  local before = getInventory():findItem(ITEM_ID)
+  amount = math.min(amount, before)
+  local gemsBefore = bot.gem_count or 0
+  gemsEarnedMsg = nil
+  bot:trash(ITEM_ID, amount)
+  for _ = 1, 80 do
+    listenEvents(0.03)
+    local now = getInventory():findItem(ITEM_ID)
+    if now < before then
+      local n = before - now
+      trashed = trashed + n
+      -- the game's own "N Fish Tank recycled, M gems earned." message is the exact number; wait a moment for it
+      for _ = 1, 10 do
+        if gemsEarnedMsg then break end
+        listenEvents(0.03)
+      end
+      local gained = gemsEarnedMsg or ((bot.gem_count or 0) - gemsBefore)   -- fallback: change of the gem counter
+      gemsTotal = gemsTotal + gained
+      print("Trashed " .. n .. " x " .. info.name .. " (total " .. trashed .. ", " .. now .. " left in backpack)")
+      print("Gems earned: +" .. gained .. " from " .. n .. " items (" .. string.format("%.2f", gained / n) ..
+        " per item) | total " .. gemsTotal .. " gems from " .. trashed .. " items")
+      return true
+    end
+  end
+  print("Trash of " .. amount .. " x " .. info.name .. " was not confirmed (count unchanged). Check the [Bot] Dialog lines above.")
+  return false
+end
+
+-- ===== Main loop =====
+local collected = 0
+local pass, warned, stop = 0, false, nil
+local idleMs, lastHave = 0, 0
+local trashFails = 0
+local trashCount, effectsChecked = 0, false
+local hx, hy          -- the spot the bot works from (the pile it stands on)
+local homeX, homeY     -- tile of the pile the bot is standing on
+local nextPileCheck = 0
+local nearCount = 0    -- checks in a row with a higher-id player near the bot
+local lastTriedReset = 0
+local disrupted = false  -- true while offline / out of the target world; cleared (with a state reset) once back
+
+-- Moves to another pile (or stays) and makes the bot's own bookkeeping match where it REALLY is afterwards.
+local function relocate(reason)
+  print(reason)
+  local moved = goToSmallestPile()
+  hx, hy = botTile()
+  homeX, homeY = hx, hy
+  nearCount, idleMs = 0, 0
+  if moved then print("New spot: " .. hx .. "," .. hy) else nextPileCheck = pass + 25 end
+  return moved
+end
+
+local function finish(have)
+  if gemsCutMsg then
+    stop = "Finished: gems are cut (" .. gemsCutMsg .. "). Trashed " .. trashed .. " items for " .. gemsTotal .. " gems."
+    return
+  end
+  if TRASH_LEFTOVER and have > 0 then trashNow(have) end
+  stop ="Finished: no " .. info.name .. " pile left on the ground. Trashed " .. trashed .. " in total."
+end
+
+while not stop do
+  if gemsCutMsg then
+    stop = "Finished: gems are cut (" .. gemsCutMsg .. "). Trashed " .. trashed .. " items for " .. gemsTotal .. " gems."
+  elseif bot.status ~= "in_game" then
+    -- offline / reconnecting (Mori's auto-reconnect brings the bot back): just wait, never stop
+    if not disrupted then print("Connection lost, waiting to resume...") disrupted = true end
+    sleep(1000)
+  elseif WORLD ~= "" and not bot:isInWorld(WORLD) then
+    -- kicked out / reconnected into the lobby: go back to the target world, keep trying until it works
+    if not disrupted then print("Left world " .. WORLD .. ", going back...") disrupted = true end
+    if not ensureWorld() then
+      print("Could not enter world " .. WORLD .. " yet, trying again in " .. RETRY_MS / 1000 .. "s.")
+      sleep(RETRY_MS)
+    end
+  elseif not bot:isInWorld() or not worldSnap() then
+    if not warned then print("Waiting to be in a world...") warned = true end
+    disrupted = true
+    sleep(1000)
+  else
+    warned = false
+    if disrupted then
+      -- back to normal: forget everything that only made sense before the interruption and carry on.
+      -- The spot (hx,hy) is kept: the bot walks back to it below (or picks another pile if that fails).
+      disrupted = false
+      skippedPiles, tried = {}, {}
+      lastTriedReset, nearCount, idleMs, nextPileCheck = pass, 0, 0, 0
+      trashFails = 0
+      print("Back in the world, resuming.")
+      lastHave = getInventory():findItem(ITEM_ID)
+    end
+    if not hx then
+      -- first start: go to the smallest free pile. If there is none and nothing is left to do, finish.
+      if not goToSmallestPile() then
+        local objs = getObjects()
+        if groundTotal(objs) < MIN_PILE then
+          finish(getInventory():findItem(ITEM_ID))
+        else
+          print("No usable pile right now (players near / blocked), trying again in " .. RETRY_MS / 1000 .. "s.")
+          skippedPiles = {}
+          sleep(RETRY_MS)
+        end
+      else
+        hx, hy = botTile()
+        homeX, homeY = hx, hy
+        lastHave = getInventory():findItem(ITEM_ID)
+        print("Working spot: " .. hx .. "," .. hy)
+      end
+    end
+    if hx and not stop and not effectsChecked then
+      effectsChecked = true
+      checkEffects()                      -- never start while the "gems cut" malady is active
+      if gemsCutMsg then finish(0) end
+    end
+    if hx and not stop then
+      pass = pass + 1
+      tick()   -- the only event poll per pass; the actions below already wait for themselves
+      local bx, by = botTile()
+      local trashedNow = false
+
+      -- The bot is no longer on its spot although the script did not move it (server teleport / respawn / kick and
+      -- rejoin): walk back to the spot instead of working from wherever it ended up (e.g. beside the white door).
+      if bx ~= hx or by ~= hy then
+        print("Bot was moved from " .. hx .. "," .. hy .. " to " .. bx .. "," .. by .. " (server teleport or rejoin), going back.")
+        if not standOn(hx, hy) then
+          relocate("Could not get back to the spot " .. hx .. "," .. hy .. ", picking another pile.")
+        end
+        bx, by = botTile()
+      end
+
+      -- 0. Another player too close? A LOWER net id keeps the spot and the bot gives way; a higher one may stay for
+      -- PLAYER_PATIENCE checks before the bot gives way anyway.
+      if pass % PLAYER_CHECK_EVERY == 0 then
+        local w = worldSnap()
+        if w then
+          local n, lower = playersNear(otherPlayers(w), bx, by)
+          if n > 0 then
+            nearCount = nearCount + 1
+            if lower or nearCount >= PLAYER_PATIENCE then
+              relocate("A player is within " .. PLAYER_GAP .. " tiles of the bot, moving to another pile.")
+              bx, by = botTile()
+            end
+          else
+            nearCount = 0
+          end
+        end
+      end
+
+      -- ONE inventory read and ONE object read per pass (every call is a ~10 ms request to the bot thread)
+      local inv = getInventory()
+      local have = inv:findItem(ITEM_ID)
+      local objs = getObjects()
+
+      -- 1. TRASH exactly TRASH_AMOUNT as soon as the backpack holds that many (or cannot take more of the item)
+      -- Pickup requests go out BEFORE the trash, so the server collects while the trash is being confirmed.
+      local requested = 0
+      if have < TRASH_AMOUNT and pass - lastTriedReset >= 8 then tried = {} lastTriedReset = pass end
+      requested = collectInRange(objs, inv)
+      collected = collected + requested
+
+      local toTrash = 0
+      if have >= TRASH_AMOUNT then toTrash = TRASH_AMOUNT
+      elseif have > 0 and not inv:canCollect(ITEM_ID) then toTrash = have end
+      if toTrash > 0 then
+        if trashNow(toTrash) then
+          trashedNow = true
+          trashFails = 0
+          trashCount = trashCount + 1
+          if CHECK_EFFECTS_EVERY > 0 and trashCount % CHECK_EFFECTS_EVERY == 0 and not gemsCutMsg then
+            checkEffects()
+          end
+        else
+          trashFails = trashFails + 1
+          if trashFails >= 3 then
+            print("Trash keeps failing, pausing " .. FAIL_PAUSE_S .. "s (never stopping).")
+            sleep(FAIL_PAUSE_S * 1000)
+            trashFails = 0
+          end
+        end
+        inv = getInventory()
+        have = inv:findItem(ITEM_ID)
+        if gemsCutMsg then finish(have) end   -- finish at once, before anything else happens in this pass
+        if trashedNow and not stop then
+          -- room again: collect straight away (objects the server did not take while the backpack was full may be retried)
+          tried = {} lastTriedReset = pass
+          local more = collectInRange(getObjects(), inv)
+          requested = requested + more
+          collected = collected + more
+        end
+      end
+
+      -- 2. The pickup requests were sent above. The bot stays on its pile; only when that pile is used up (nothing left
+      -- on or beside its tile) it moves on.
+
+      if not stop and pass >= nextPileCheck then
+        local left = 0   -- ALL ITEM_ID objects on the pile tile or beside it (drops land next to it), any attempts
+        for _, o in ipairs(objs) do
+          if o.id == ITEM_ID then
+            local ox, oy = math.floor(o.x / 32), math.floor((o.y + OBJ_Y_BIAS) / 32)
+            if math.abs(ox - homeX) <= 1 and math.abs(oy - homeY) <= 1 then left = left + (o.count or 1) end
+          end
+        end
+        if left == 0 and requested == 0 then
+          if groundTotal(objs) < MIN_PILE then
+            finish(getInventory():findItem(ITEM_ID))
+          else
+            relocate("Pile at " .. homeX .. "," .. homeY .. " is used up, looking for the next smallest pile.")
+          end
+        end
+      end
+
+      if not stop then
+        -- idle = nothing trashed, nothing picked up and no item gained; measured in time, so server lag cannot stop the
+        -- script while pickups are still on their way
+        if not trashedNow and requested == 0 and have <= lastHave then
+          sleep(40)
+          idleMs = idleMs + 40
+          if idleMs >= IDLE_STOP_S * 1000 then
+            if groundTotal(getObjects()) < MIN_PILE then
+              finish(getInventory():findItem(ITEM_ID))
+            else
+              idleMs = 0
+              relocate("Nothing to do for " .. IDLE_STOP_S .. "s here, looking for another pile.")
+            end
+          end
+        else
+          idleMs = 0
+        end
+        lastHave = have
+        if pass % 25 == 0 then
+          print("Trashed " .. trashed .. " items -> " .. gemsTotal .. " gems, pickup requests " .. collected .. ", " .. have .. " in backpack")
+        end
+      end
+    end
+  end
+end
+print(stop)
+print("Done: trashed " .. trashed .. " items for " .. gemsTotal .. " gems, pickup requests " .. collected)

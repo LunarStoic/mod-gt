@@ -1,4 +1,4 @@
-import type { BotStatus, WorldObject, InventoryItem } from './api'
+import type { BotStatus, WorldObject, InventoryItem, ProfileInfo } from './api'
 import { authStore } from './auth'
 
 // ── Event payload types ────────────────────────────────────────────────────
@@ -28,6 +28,7 @@ export type WsEventMap = {
     global_playtime: number
     awesomeness: number
   }
+  BotProfile: { bot_id: number; profile: ProfileInfo }
   PlayerSpawn: { bot_id: number; net_id: number; name: string; country: string; x: number; y: number }
   PlayerMove: { bot_id: number; net_id: number; x: number; y: number }
   PlayerLeave: { bot_id: number; net_id: number }

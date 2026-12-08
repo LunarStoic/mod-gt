@@ -105,6 +105,7 @@ export function BotDetail({ bot }: { bot: LiveBot }) {
             ping_ms: s.ping_ms,
             delays: s.delays,
             track_info: s.track_info,
+            profile: s.profile ?? null,
             auto_collect: s.auto_collect,
             collect_radius_tiles: s.collect_radius_tiles,
             collect_blacklist: s.collect_blacklist,

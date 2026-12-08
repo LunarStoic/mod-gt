@@ -1,0 +1,81 @@
+-- PROBE ONLY: finds the Vending Hub(s) in the world, walks within reach, wrenches the first one and prints the dialog the
+-- game sends (buttons, text fields, embedded data, full raw text). It changes NOTHING (no stock, no price, no drop/trash).
+-- Send the printed lines to Claude so the restock-through-hub script can be written for the real dialog.
+local WHICH = 1          -- which hub of the list (1 = nearest to the bot)
+local REACH = 2          -- stand within this many tiles of the hub
+local bot = getBot()
+bot.walk_delay = 100
+bot:setAutoCollect(false)
+if bot.status ~= "in_game" or not bot:isInWorld() then print("The bot is not in a world.") return end
+
+local dialogs = 0
+addEvent(Event.variantlist, function(vl, net_id)
+  pcall(function()
+    local fn = vl:get(0):getString()
+    if fn == "OnDialogRequest" then
+      dialogs = dialogs + 1
+      local text = tostring(vl:get(1):getString() or "")
+      print("[Dialog #" .. dialogs .. "] " .. text:gsub("\n", " / "))
+    elseif fn == "OnConsoleMessage" or fn == "OnTextOverlay" then
+      print("[Server] " .. tostring(vl:get(1):getString() or ""):gsub("`.", ""))
+    end
+  end)
+end)
+
+local w = bot:getWorld()
+local W = w.x or 100
+local me = getLocal()
+local mx, my = math.floor(me.posx / 32), math.floor(me.posy / 32)
+local hubs, machines = {}, 0
+for y = 0, (w.y or 60) - 1 do
+  for x = 0, W - 1 do
+    local t = w:getTile(x, y)
+    if t and t.fg ~= 0 then
+      local info = getInfo(t.fg)
+      local n = info and info.name and info.name:lower() or ""
+      if n:find("vend", 1, true) then
+        if n:find("hub", 1, true) then
+          hubs[#hubs + 1] = { x = x, y = y, id = t.fg, name = info.name, d = math.abs(x - mx) + math.abs(y - my) }
+        else
+          machines = machines + 1
+        end
+      end
+    end
+  end
+end
+table.sort(hubs, function(a, b) return a.d < b.d end)
+print(#hubs .. " vending hub(s), " .. machines .. " vending machine(s) in this world.")
+for i, h in ipairs(hubs) do
+  if i > 10 then break end
+  print("  " .. i .. ". " .. h.name .. " (id " .. h.id .. ") at " .. h.x .. "," .. h.y)
+end
+local h = hubs[WHICH]
+if not h then print("No vending hub found (item name must contain 'vend' and 'hub').") return end
+
+local function near()
+  local bx, by = math.floor(getLocal().posx / 32), math.floor(getLocal().posy / 32)
+  return math.max(math.abs(bx - h.x), math.abs(by - h.y)) <= REACH
+end
+if not near() then
+  local spots = {}
+  for dy = -REACH, REACH do
+    for dx = -REACH, REACH do
+      local sx, sy = h.x + dx, h.y + dy
+      local t = (dx ~= 0 or dy ~= 0) and sx >= 0 and sy >= 0 and sx < W and w:getTile(sx, sy)
+      if t and t.fg == 0 then spots[#spots + 1] = { sx, sy, math.abs(dx) + math.abs(dy) } end
+    end
+  end
+  table.sort(spots, function(a, b) return a[3] < b[3] end)
+  for i, s in ipairs(spots) do
+    if i > 8 or near() then break end
+    bot:findPath(s[1], s[2])
+    listenEvents(0.3)
+  end
+end
+if not near() then print("Could not get within " .. REACH .. " tiles of the hub.") return end
+
+print("Wrenching the hub at " .. h.x .. "," .. h.y)
+bot:wrench(h.x, h.y)
+listenEvents(4)
+if dialogs == 0 then print("No dialog arrived (not the owner / too far?). Check the [Server] lines above.") end
+print("Probe done. Nothing was changed.")

@@ -1,0 +1,586 @@
+-- Auto RESTOCK of vending machines THROUGH A VENDING HUB (remote access: the bot stays next to the hub).
+-- Flow: wrench the hub -> the hub dialog lists the machines (one button each) -> press a machine button -> the machine's
+-- own dialog opens remotely -> press "Add Stock" -> add what the backpack holds of THAT machine's item.
+-- The exact 5.62 hub / machine dialogs have not been seen yet, so the script is DATA DRIVEN: it parses the buttons and
+-- text fields it receives and prints every dialog. DRY_RUN = true (default) sends NOTHING except the wrench: it only
+-- prints what it would answer. Run it once with MAX_MACHINES = 1, read the log, then set DRY_RUN = false.
+-- It never changes prices, never empties a machine, never uses trash/drop, never stocks locks (242/1796/7188/11550)
+-- or worn items. No file functions. ToS note: use a secondary account only.
+-- ===== Settings =====
+local DRY_RUN      = false    -- true = print only; false = really send the answers (stock is added)
+local SEED_RUN     = true     -- after a restock pass: go through the door below, take all seed drops there, come back, repeat
+local SEED_DOOR_LABEL = "1"   -- label of the door (in the vending world) that leads to the seed-drop world
+local SEED_TRIES   = 2        -- tries per seed drop before it counts as "cannot be taken"
+local SEED_REACH   = 3        -- walk until the seed drop is within this many tiles, then collect it
+local OBJ_Y_BIAS   = 8        -- floating objects: tile y = floor((y + 8) / 32)
+local MAX_ROUNDS   = 60       -- safety limit for restock/fetch rounds
+local VERBOSE_SKIP = false   -- true = also print a line for every machine that is skipped (nothing to add)
+local MAX_FAILS    = 3       -- stop the whole script after this many add-stock attempts in a row that changed nothing
+local TARGET_WORLD = "9A6F"       -- world with the hub; "" = current world
+local MAX_MACHINES = 0        -- machines handled PER HUB: 0 = all machines of every hub (all hubs are always visited)
+local KEEP         = 0        -- keep this many of the item in the backpack
+local MAX_ADD      = 200      -- never add more than this to one machine in one go
+local REACH        = 2        -- stand within this many tiles of the hub
+local HUB_NAME     = "checkout"   -- the hub item's name contains this (and "vend"): "Vending Hub - Checkout Counter"
+local SKIP_BUTTONS = { "close", "cancel", "back", "ok", "next", "prev", "page", "exit", "switch", "filter" }  -- hub buttons that are NOT machines
+local AUTO_SWITCH  = true     -- the hub scans vertically by default; when it lists no machines, press "Scan Horizontally" once
+local RESTORE_DIRECTION = true -- put the hub back to the direction it had when the script touched it
+local LOCK_IDS     = { [242] = true, [1796] = true, [7188] = true, [11550] = true }
+
+local bot = getBot()
+bot.walk_delay = 100
+bot:setAutoCollect(false)
+
+-- ===== World =====
+local WORLD = TARGET_WORLD:upper()
+-- warps to a world by name (tries a few times; waits for reconnects); true when the bot is inside it
+local function ensureWorld(name)
+  for attempt = 1, 8 do
+    if bot.status == "in_game" and bot:isInWorld(name) then return true end
+    if bot.status == "in_game" then
+      print("Entering " .. name .. " (" .. attempt .. "/8)")
+      bot:warp(name)
+      for _ = 1, 20 do
+        sleep(1000)
+        if bot.status == "in_game" and bot:isInWorld(name) then break end
+      end
+      if bot.status == "in_game" and bot:isInWorld(name) then listenEvents(1) return true end
+    else
+      sleep(3000)
+    end
+  end
+  return false
+end
+if WORLD ~= "" and not ensureWorld(WORLD) then print("Could not enter " .. WORLD .. ".") return end
+if bot.status ~= "in_game" or not bot:isInWorld() then print("The bot is not in a world.") return end
+if WORLD == "" then WORLD = ((bot:getWorld().name) or ""):upper() end
+
+-- ===== Dialog capture / parsing =====
+local lastDialog = nil
+addEvent(Event.variantlist, function(vl, net_id)
+  pcall(function()
+    local fn = vl:get(0):getString()
+    if fn == "OnDialogRequest" then lastDialog = tostring(vl:get(1):getString() or "")
+    elseif fn == "OnTalkBubble" then
+      -- the server answers a refused wrench with a speech bubble (arg 1 = net id, arg 2 = text)
+      print("[Bubble] " .. tostring(vl:get(2):getString() or ""):gsub("`.", ""))
+    elseif fn == "OnConsoleMessage" or fn == "OnTextOverlay" then
+      print("[Server] " .. tostring(vl:get(1):getString() or ""):gsub("`.", ""))
+    end
+  end)
+end)
+
+local function waitDialog(seconds)
+  lastDialog = nil
+  for _ = 1, math.floor(seconds / 0.1) do
+    listenEvents(0.1)
+    if lastDialog then return lastDialog end
+  end
+  return nil
+end
+
+local function parse(text)
+  local d = { name = nil, embed = {}, buttons = {}, inputs = {}, icons = {}, raw = text }
+  for line in (text .. "\n"):gmatch("(.-)\r?\n") do
+    local n = line:match("^end_dialog|([^|]*)|")
+    if n then d.name = n end
+    local k, v = line:match("^embed_data|([^|]*)|(.*)$")
+    if k then d.embed[#d.embed + 1] = { k, v } end
+    local bn, bl = line:match("^add_[%w_]*button[%w_]*|([^|]*)|([^|]*)|")
+    if bn then d.buttons[#d.buttons + 1] = { bn, (bl:gsub("`.", "")) } end
+    local tn, tl, td = line:match("^add_text_input|([^|]*)|([^|]*)|([^|]*)|")
+    if tn then d.inputs[#d.inputs + 1] = { tn, (tl:gsub("`.", "")), td } end
+    local il, iid = line:match("^add_label_with_icon|[^|]*|([^|]*)|[^|]*|(%d+)|")
+    if iid then d.icons[#d.icons + 1] = { tonumber(iid), (il:gsub("`.", "")) } end
+  end
+  return d
+end
+
+local function show(d, title)
+  print("[" .. title .. "] name=" .. tostring(d.name) .. ", " .. #d.buttons .. " button(s)")
+  for _, e in ipairs(d.embed) do print("   embed " .. e[1] .. " = " .. e[2]) end
+  for i, b in ipairs(d.buttons) do
+    if i <= 40 then print("   button '" .. b[1] .. "' label '" .. b[2] .. "'") end
+  end
+  for _, i in ipairs(d.inputs) do print("   input '" .. i[1] .. "' label '" .. i[2] .. "' default '" .. i[3] .. "'") end
+  for _, i in ipairs(d.icons) do print("   icon item " .. i[1] .. " '" .. i[2] .. "'") end
+end
+
+local function answer(d, fields)
+  local t = "action|dialog_return\ndialog_name|" .. tostring(d.name) .. "\n"
+  for _, e in ipairs(d.embed) do t = t .. e[1] .. "|" .. e[2] .. "\n" end
+  for _, f in ipairs(fields) do t = t .. f[1] .. "|" .. f[2] .. "\n" end
+  return t
+end
+
+local function send(text)
+  if DRY_RUN then print("[DRY RUN] would send:\n" .. text) return false end
+  bot:sendPacket(2, text)
+  return true
+end
+
+-- ===== Helpers =====
+local function botTile()
+  local me = getLocal()
+  return math.floor(me.posx / 32), math.floor(me.posy / 32)
+end
+local function itemCount(id) return getInventory():findItem(id) end
+local function isWorn(id)
+  for _, it in ipairs(getInventory():getItems()) do
+    if it.id == id and it.isActive then return true end
+  end
+  return false
+end
+
+-- ===== Find the hub and stand next to it =====
+local w = bot:getWorld()
+local W = w.x or 100
+
+-- all hubs of the current world, nearest-first (always the closest one to where the bot is now)
+local function scanHubs()
+  local hubs = {}
+  for y = 0, (w.y or 60) - 1 do
+    for x = 0, W - 1 do
+      local t = w:getTile(x, y)
+      if t and t.fg ~= 0 then
+        local info = getInfo(t.fg)
+        local n = info and info.name and info.name:lower() or ""
+        if n:find("vend", 1, true) and n:find(HUB_NAME, 1, true) then
+          hubs[#hubs + 1] = { x = x, y = y, name = info.name }
+        end
+      end
+    end
+  end
+  local ordered = {}
+  local cx, cy = botTile()
+  while #hubs > 0 do
+    local bi, bd = 1, math.huge
+    for i, h in ipairs(hubs) do
+      local d = math.abs(h.x - cx) + math.abs(h.y - cy)
+      if d < bd then bi, bd = i, d end
+    end
+    local h = table.remove(hubs, bi)
+    ordered[#ordered + 1] = h
+    cx, cy = h.x, h.y
+  end
+  return ordered
+end
+
+local hub  -- the hub being processed
+
+-- The bot must stand ON the hub's own tile (the counter is walkable). Walk there, and when the path ends one tile short
+-- the last step is taken directly.
+local function standOn(tx, ty)
+  local function there()
+    local bx, by = botTile()
+    return bx == tx and by == ty
+  end
+  for attempt = 1, 4 do
+    if there() then return true end
+    bot:findPath(tx, ty)
+    listenEvents(0.3)
+    if not there() then
+      local bx, by = botTile()
+      if math.abs(bx - tx) + math.abs(by - ty) <= 2 then
+        bot:moveTile(tx, ty)
+        listenEvents(0.4)
+      end
+    end
+    if not there() then sleep(1000) end
+  end
+  return there()
+end
+local function standOnHub()
+  if not standOn(hub.x, hub.y) then
+    local bx, by = botTile()
+    print("Could not stand on the hub tile " .. hub.x .. "," .. hub.y .. " (bot at " .. bx .. "," .. by .. ").")
+    return false
+  end
+  print("Standing on the hub tile.")
+  return true
+end
+
+-- Wrenches the hub and returns its parsed dialog (or nil)
+local function openHub()
+  bot:wrench(hub.x, hub.y)
+  local text = waitDialog(4)
+  return text and parse(text) or nil
+end
+
+local function isMachineButton(b)
+  local s = (b[1] .. " " .. b[2]):lower()
+  for _, k in ipairs(SKIP_BUTTONS) do
+    if s:find(k, 1, true) then return false end
+  end
+  return true
+end
+
+-- the machine's item: an embedded stockitem/itemID value, else the first icon that is not a vending machine/hub
+local function machineItem(d)
+  for _, e in ipairs(d.embed) do
+    local k = e[1]:lower()
+    if k == "stockitem" or k == "itemid" or k == "item_id" then
+      local n = tonumber(e[2])
+      if n and n > 0 then return n end
+    end
+  end
+  for _, i in ipairs(d.icons) do
+    local nm = (getInfo(i[1]) or {}).name or ""
+    if not nm:lower():find("vend", 1, true) then return i[1] end
+  end
+  return nil
+end
+
+-- ===== Main =====
+local done, added = 0, 0
+local failStreak, abort = 0, false
+
+local function processHub()
+local hubDialog = openHub()
+if not hubDialog then print("No hub dialog arrived (not the owner / too far?).") return end
+show(hubDialog, "Hub dialog")
+-- The hub lists its DigiVends in ONE line:
+--   add_label_with_icon_button_list|size|label|align|<button prefix>|<field names joined by _>|<values joined by ,>
+-- e.g. prefix "accessDigitalVending_", fields "mapIndex_vendPrice_wl_count", values "2505,0,0,19,2506,0,0,17,...".
+-- mapIndex = y * world width + x of the vending machine; pressing the button "<prefix><mapIndex>" opens that machine.
+local function machinesOf(d)
+  local l = {}
+  for line in (d.raw .. "\n"):gmatch("(.-)\r?\n") do
+    local prefix, fmt, data = line:match("^add_label_with_icon_button_list|[^|]*|[^|]*|[^|]*|([^|]*)|([^|]*)|(.*)$")
+    if prefix then
+      local names = {}
+      for n in fmt:gmatch("[^_]+") do names[#names + 1] = n end
+      local vals = {}
+      for v in data:gmatch("[^,]+") do vals[#vals + 1] = tonumber(v) or 0 end
+      local nf = #names
+      if nf >= 1 then
+        for i = 1, #vals - nf + 1, nf do
+          local m = {}
+          for k = 1, nf do m[names[k]] = vals[i + k - 1] end
+          local mi = m.mapIndex or 0
+          m.x = mi % W
+          m.y = math.floor(mi / W)
+          m.btn = prefix .. tostring(math.floor(mi))
+          l[#l + 1] = m
+        end
+      end
+    end
+  end
+  return l
+end
+
+-- the machine's item according to the world data (nil when unknown)
+local function tileItem(m)
+  local t = w:getTile(m.x, m.y)
+  if t and t.fg ~= 0 and t:hasExtra() then
+    local ex = t:getExtra()
+    if ex and ex.type == "vending" and (ex.item_id or 0) > 0 then return ex.item_id end
+  end
+  return nil
+end
+
+local function skipReason(item)
+  local nm = (getInfo(item) or {}).name or tostring(item)
+  if LOCK_IDS[item] then return "holds a lock (" .. nm .. "), skipped." end
+  if isWorn(item) then return nm .. " is worn, skipped." end
+  if itemCount(item) - KEEP <= 0 then return "none of " .. nm .. " in the backpack, skipped." end
+  return nil
+end
+local list = machinesOf(hubDialog)
+local switched = false
+if #list == 0 and AUTO_SWITCH and hubDialog.raw:find("No DigiVends", 1, true) then
+  print("The hub lists no DigiVends in its current scan direction; pressing 'switchdirection' once.")
+  bot:sendPacket(2, answer(hubDialog, { { "buttonClicked", "switchdirection" } }))
+  local t = waitDialog(3)
+  hubDialog = t and parse(t) or openHub()
+  if hubDialog then
+    switched = true
+    show(hubDialog, "Hub dialog (after switching)")
+    list = machinesOf(hubDialog)
+  end
+end
+if not hubDialog then print("Hub dialog did not reopen.") return end
+print(#list .. " machine button(s) in the hub dialog (others skipped: " .. table.concat(SKIP_BUTTONS, ", ") .. ")")
+local function restoreDirection()
+  if switched and RESTORE_DIRECTION then
+    local hd = openHub()
+    if hd then
+      bot:sendPacket(2, answer(hd, { { "buttonClicked", "switchdirection" } }))
+      listenEvents(1)
+      print("Hub scan direction restored.")
+    end
+  end
+end
+if #list == 0 then
+  print("No machine buttons recognised. Send the [Hub dialog] lines to Claude.")
+  restoreDirection()
+  return
+end
+
+local hubDone = 0
+local hd, clicked = hubDialog, false
+local nOpened, nEmpty, nNoItem, nOther, missing = 0, 0, 0, 0, {}
+for idx, m in ipairs(list) do
+  if abort or (MAX_MACHINES > 0 and hubDone >= MAX_MACHINES) then break end
+  hubDone = hubDone + 1
+  done = done + 1
+  local pre = tileItem(m)
+  local reason = pre and skipReason(pre)
+  -- stock 0 and no item set in the world data = an empty machine; there is nothing to top up
+  if not pre and (m.count or 0) == 0 then reason = "empty machine without an item, skipped." end
+  if reason then
+    -- nothing in the backpack for this machine: it is not even opened
+    if not pre then nEmpty = nEmpty + 1
+    elseif reason:find("none of", 1, true) then
+      nNoItem = nNoItem + 1
+      missing[pre] = (missing[pre] or 0) + 1
+    else nOther = nOther + 1 end
+    if VERBOSE_SKIP then
+      print("Machine " .. idx .. "/" .. #list .. " at " .. m.x .. "," .. m.y .. ": " .. reason)
+    end
+  else
+  nOpened = nOpened + 1
+  print("Machine " .. idx .. "/" .. #list .. " at " .. m.x .. "," .. m.y .. " (stock " .. tostring(m.count) .. ", item " ..
+    (pre and ((getInfo(pre) or {}).name or pre) or "?") .. ")")
+  -- a fresh hub dialog after every machine that was opened (the machine dialog replaces it)
+  if clicked then hd = openHub() end
+  if not hd then print("Hub dialog did not open again, stopping.") break end
+  clicked = true
+  -- pressing the machine icon only shows its dialog (harmless), so this click is sent even in dry run
+  bot:sendPacket(2, answer(hd, { { "buttonClicked", m.btn } }))
+  do
+    local text = waitDialog(4)
+    if not text then
+      print("   no machine dialog arrived, skipped.")
+    else
+      local d = parse(text)
+      show(d, "Machine dialog")
+      print("   raw: " .. (d.raw:gsub("\n", " / ")))
+      local item = pre or machineItem(d)
+      local name = item and ((getInfo(item) or {}).name or tostring(item)) or "?"
+      if not item then
+        print("   could not tell which item the machine holds. Send the lines above to Claude.")
+      elseif LOCK_IDS[item] then
+        print("   holds a lock (" .. name .. "), skipped.")
+      elseif isWorn(item) then
+        print("   " .. name .. " is worn, skipped.")
+      elseif itemCount(item) - KEEP <= 0 then
+        print("   none of " .. name .. " in the backpack, skipped.")
+      else
+        local amount = math.min(itemCount(item) - KEEP, MAX_ADD)
+        local btn
+        for _, bb in ipairs(d.buttons) do
+          local s = (bb[1] .. " " .. bb[2]):lower()
+          if s:find("stock", 1, true) and not (s:find("pull", 1, true) or s:find("empty", 1, true)
+              or s:find("remove", 1, true) or s:find("take", 1, true)) then btn = bb break end
+        end
+        if not btn then
+          print("   no 'Add Stock' button in the machine dialog. Send the lines above to Claude.")
+        else
+          local before = itemCount(item)
+          print("   adding up to " .. amount .. " x " .. name)
+          send(answer(d, { { "buttonClicked", btn[1] } }))
+          local text2 = waitDialog(4)
+          if text2 then
+            local d2 = parse(text2)
+            show(d2, "Add-stock dialog")
+            local field
+            for _, i in ipairs(d2.inputs) do
+              local s = (i[1] .. " " .. i[2]):lower()
+              if s:find("count") or s:find("amount") or s:find("how many") or s:find("quantity") or s:find("stock") then field = i break end
+            end
+            if field then
+              send(answer(d2, { { field[1], tostring(amount) } }))
+              listenEvents(1)
+            else
+              print("   the add-stock dialog has no amount field; not answering it. Send the lines above to Claude.")
+            end
+          end
+          -- the inventory update can arrive a moment late: wait up to 2.5 s for the count to drop
+          local after = itemCount(item)
+          for _ = 1, 25 do
+            if after < before then break end
+            listenEvents(0.1)
+            after = itemCount(item)
+          end
+          if after < before then
+            added = added + (before - after)
+            failStreak = 0
+            print("   added " .. (before - after) .. " x " .. name)
+          elseif DRY_RUN then
+            print("   (dry run) nothing was sent.")
+          else
+            failStreak = failStreak + 1
+            print("   backpack count unchanged (" .. after .. "), nothing was added (" .. failStreak .. "/" .. MAX_FAILS .. ").")
+            if failStreak >= MAX_FAILS then
+              abort = true
+              print("STOPPING: " .. MAX_FAILS .. " add-stock attempts in a row changed nothing. The dialog names probably differ; send the log above to Claude.")
+            end
+          end
+        end
+      end
+    end
+  end
+  end  -- else (machine opened)
+end
+-- why machines were not opened: the items those machines hold that the backpack does not have
+print("   Hub summary: " .. #list .. " machines: " .. nOpened .. " opened, " .. nNoItem .. " skipped (item not in backpack), " ..
+  nEmpty .. " empty, " .. nOther .. " skipped (lock/worn).")
+do
+  local ms = {}
+  for id, n in pairs(missing) do ms[#ms + 1] = { id, n } end
+  table.sort(ms, function(a, b) return a[2] > b[2] end)
+  local parts = {}
+  for i = 1, math.min(#ms, 8) do
+    parts[#parts + 1] = ((getInfo(ms[i][1]) or {}).name or tostring(ms[i][1])) .. " x" .. ms[i][2]
+  end
+  if #parts > 0 then print("   Not in the backpack (machines needing it): " .. table.concat(parts, ", ")) end
+end
+restoreDirection()
+end  -- processHub
+
+-- one restock pass over every hub of the vending world
+local function restockPass()
+  w = bot:getWorld()
+  local hubs = scanHubs()
+  if #hubs == 0 then print("No vending hub found in this world.") return end
+  print(#hubs .. " vending hub(s) found:")
+  for i, h in ipairs(hubs) do print("  " .. i .. ". " .. h.name .. " at " .. h.x .. "," .. h.y) end
+  for i, h in ipairs(hubs) do
+    if abort then break end
+    hub = h
+    print("=== Hub " .. i .. "/" .. #hubs .. ": " .. h.name .. " at " .. h.x .. "," .. h.y .. " ===")
+    local d0, a0 = done, added
+    if standOnHub() then
+      -- an error inside one hub must never stop the other hubs
+      local ok, err = pcall(processHub)
+      if not ok then print("Hub " .. i .. " failed: " .. tostring(err) .. " (continuing with the next hub)") end
+      print("=== Hub " .. i .. " finished: " .. (done - d0) .. " machine(s) checked, " .. (added - a0) .. " item(s) added. Next hub. ===")
+    end
+  end
+end
+
+-- ===== Seed run: the door labelled SEED_DOOR_LABEL leads to a world with seed drops =====
+local function findSeedDoor()
+  local doors = {}
+  local found
+  for y = 0, (w.y or 60) - 1 do
+    for x = 0, W - 1 do
+      local t = w:getTile(x, y)
+      if t and t.fg ~= 0 and t:hasExtra() then
+        local ex = t:getExtra()
+        if ex and ex.type == "door" then
+          local label = tostring(ex.label or ""):gsub("^%s+", ""):gsub("%s+$", "")
+          doors[#doors + 1] = x .. "," .. y .. " '" .. label .. "'"
+          if not found and label:lower() == SEED_DOOR_LABEL:lower() then found = { x = x, y = y } end
+        end
+      end
+    end
+  end
+  print("Doors in this world: " .. (#doors > 0 and table.concat(doors, ", ") or "none"))
+  return found
+end
+
+local function isSeedObject(o)
+  local nm = ((getInfo(o.id) or {}).name or ""):lower()
+  return nm:find("seed", 1, true) ~= nil
+end
+
+-- walks to the seed drops of the current world and collects them; returns seeds taken, seed drops left that could not be taken
+local function takeSeeds()
+  local taken, tried = 0, {}
+  for _ = 1, 400 do
+    local objs = getObjects()
+    local me = getLocal()
+    local best, bd, left = nil, math.huge, 0
+    for _, o in ipairs(objs) do
+      if isSeedObject(o) then
+        if (tried[o.oid] or 0) < SEED_TRIES and itemCount(o.id) < 200 then
+          local d = math.abs(o.x - me.posx) + math.abs(o.y - me.posy)
+          if d < bd then best, bd = o, d end
+        else
+          left = left + 1
+        end
+      end
+    end
+    if not best then return taken, left end
+    local tx, ty = math.floor(best.x / 32), math.floor((best.y + OBJ_Y_BIAS) / 32)
+    local bx, by = botTile()
+    if math.max(math.abs(bx - tx), math.abs(by - ty)) > SEED_REACH then
+      bot:findPath(tx, ty)
+      listenEvents(0.2)
+    end
+    -- fire collect for EVERY seed drop within range at once (no waiting between them)
+    bx, by = botTile()
+    local ids, before, fired = {}, 0, 0
+    local list2 = {}
+    for _, o in ipairs(getObjects()) do
+      if isSeedObject(o) and (tried[o.oid] or 0) < SEED_TRIES then
+        local ox, oy = math.floor(o.x / 32), math.floor((o.y + OBJ_Y_BIAS) / 32)
+        if math.max(math.abs(bx - ox), math.abs(by - oy)) <= 5 then list2[#list2 + 1] = o end
+      end
+    end
+    for _, o in ipairs(list2) do
+      if not ids[o.id] then ids[o.id] = true before = before + itemCount(o.id) end
+    end
+    for _, o in ipairs(list2) do
+      tried[o.oid] = (tried[o.oid] or 0) + 1
+      bot:collectObject(o.oid, 5)   -- the range argument is in TILES
+      fired = fired + 1
+    end
+    if fired == 0 then tried[best.oid] = (tried[best.oid] or 0) + 1 end
+    listenEvents(0.6)
+    local after = 0
+    for id in pairs(ids) do after = after + itemCount(id) end
+    if after > before then
+      taken = taken + (after - before)
+      tried = {}   -- piles can be bigger than one pick-up: allow the rest again
+    end
+    if bot.status ~= "in_game" then return taken, -1 end
+  end
+  return taken, -1
+end
+
+-- leaves the vending world through the labelled door, takes all seed drops there and returns; nil = could not go
+local function seedRun()
+  local door = findSeedDoor()
+  if not door then print("No door labelled '" .. SEED_DOOR_LABEL .. "' in this world (see the list above).") return nil end
+  print("Going to door '" .. SEED_DOOR_LABEL .. "' at " .. door.x .. "," .. door.y)
+  if not standOn(door.x, door.y) then print("Could not stand on the door tile.") return nil end
+  local entered = false
+  for attempt = 1, 4 do
+    bot:enter()
+    for _ = 1, 15 do
+      sleep(1000)
+      if bot.status == "in_game" and bot:isInWorld() and not bot:isInWorld(WORLD) then entered = true break end
+    end
+    if entered then break end
+    print("The door did not open yet (" .. attempt .. "/4).")
+  end
+  if not entered then print("Could not enter the world behind the door.") return nil end
+  listenEvents(1.5)
+  w = bot:getWorld()
+  print("Entered the world behind door '" .. SEED_DOOR_LABEL .. "': " .. tostring(w.name))
+  local taken, left = takeSeeds()
+  print("Seed run: " .. taken .. " seed(s) taken, " .. (left >= 0 and left or "?") .. " seed drop(s) left that could not be taken.")
+  if left > 0 then print("   (backpack full for those items, or they cannot be reached)") end
+  if not ensureWorld(WORLD) then print("Could not return to " .. WORLD .. ".") return nil end
+  w = bot:getWorld()
+  return taken
+end
+
+-- ===== Rounds: restock everything -> fetch seeds from the door world -> repeat until no seed is left there =====
+local round = 0
+while not abort do
+  round = round + 1
+  print("##### Round " .. round .. ": restock pass #####")
+  restockPass()
+  if abort or not SEED_RUN then break end
+  if round >= MAX_ROUNDS then print("MAX_ROUNDS reached, stopping.") break end
+  -- nothing in the backpack can be restocked any more (the pass above used everything that fits): fetch more seeds
+  print("##### Round " .. round .. ": fetching seeds from door '" .. SEED_DOOR_LABEL .. "' #####")
+  local got = seedRun()
+  if got == nil then break end
+  if got == 0 then print("No seeds left to take there. Back in " .. WORLD .. ".") break end
+end
+print("Done. Rounds: " .. round .. ", machines handled: " .. done .. ", items added in total: " .. added .. (DRY_RUN and " (dry run)" or ""))

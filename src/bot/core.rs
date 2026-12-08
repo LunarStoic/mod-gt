@@ -1825,10 +1825,23 @@ Auto-reconnect is now OFF. Approve the verification email, then press Reconnect.
             }
             "OnDialogRequest" => {
                 let message = vl.get(1).map(|v| v.as_string()).unwrap_or_default();
-                self.log_console(format!("[Bot] Dialog: {}", message));
-                let cb = self.temporary_data.dialog_callback.lock().unwrap().take();
-                if let Some(cb) = cb {
-                    cb(self);
+                if let Some(mut profile) =
+                    crate::bot_state::parse_profile_dialog(&message, self.local.net_id)
+                {
+                    // The bot's own wrench dialog: keep it for the dashboard and do not let it consume a
+                    // pending dialog callback (that one belongs to a different dialog, e.g. trash/drop).
+                    profile.updated_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    self.state.write().unwrap().profile = Some(profile.clone());
+                    self.emit(WsEvent::BotProfile { bot_id: self.bot_id, profile });
+                } else {
+                    self.log_console(format!("[Bot] Dialog: {}", message));
+                    let cb = self.temporary_data.dialog_callback.lock().unwrap().take();
+                    if let Some(cb) = cb {
+                        cb(self);
+                    }
                 }
             }
             "SetHasGrowID" => {
@@ -3126,6 +3139,10 @@ Auto-reconnect is now OFF. Approve the verification email, then press Reconnect.
                 st.collect_blacklist = sorted_blacklist_vec(&self.collect_blacklist);
             }
             BotCommand::AcceptAccess => self.accept_access(),
+            BotCommand::RefreshProfile => {
+                let id = self.local.net_id;
+                self.wrench_player(id);
+            }
         }
         if settings_changed {
             self.persist_settings();

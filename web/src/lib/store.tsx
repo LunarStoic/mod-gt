@@ -1,7 +1,7 @@
 import { atom, useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { useEffect } from 'react'
 import { moriWs, type TileData } from './ws'
-import type { BotStatus, BotSummary, InventoryItem, Player, WorldObject, ItemRecord } from './api'
+import type { BotStatus, BotSummary, InventoryItem, Player, WorldObject, ItemRecord, ProfileInfo } from './api'
 import { api } from './api'
 
 export interface TrackInfo {
@@ -31,6 +31,8 @@ export interface LiveBot {
   console: string[]
   delays: { place_ms: number; walk_ms: number; twofa_secs: number; server_overload_secs: number; too_many_logins_secs: number; maintenance_secs: number }
   track_info: TrackInfo | null
+  /** Last wrench on the bot itself (active effects etc.), null until read. */
+  profile: ProfileInfo | null
   auto_collect: boolean
   collect_radius_tiles: number
   collect_blacklist: number[]
@@ -50,6 +52,7 @@ export function makeBot(id: number, username: string): LiveBot {
     objects: [], inventory: [], inventory_slots: 0, console: [],
     delays: { place_ms: 500, walk_ms: 500, twofa_secs: 120, server_overload_secs: 30, too_many_logins_secs: 5, maintenance_secs: 600 },
     track_info: null,
+    profile: null,
     auto_collect: true,
     collect_radius_tiles: 3,
     collect_blacklist: [],
@@ -142,6 +145,9 @@ export function useMoriStore() {
             awesomeness: d.awesomeness,
           },
         }))],
+
+      ['BotProfile', (d: { bot_id: number; profile: ProfileInfo }) =>
+        setBots((m) => patchBot(m, d.bot_id, { profile: d.profile }))],
 
       ['PlayerSpawn', (d: { bot_id: number; net_id: number; name: string; country: string; x: number; y: number }) =>
         setBots((m) => {

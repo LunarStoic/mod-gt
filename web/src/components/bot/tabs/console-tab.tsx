@@ -17,10 +17,12 @@ function redact(line: string) {
   return line.replace(/(ltoken string:\s*)\S+/i, '$1••••••••')
 }
 
-type Kind = 'error' | 'script' | 'status' | 'plain'
+type Kind = 'gems' | 'error' | 'script' | 'status' | 'plain'
 
 function classify(line: string): Kind {
   const t = plain(line)
+  // "200 Fish Tank recycled, 1007 gems earned." (trash result) is highlighted in blue
+  if (/recycled,?\s*[\d,]+\s*gems earned/i.test(t)) return 'gems'
   if (/^\[Lua/i.test(t) || /(error|failed|disconnected)/i.test(t)) return 'error'
   if (/^\[Script\]/i.test(t)) return 'script'
   if (/^\[(Status|Notice|Notification|Bubble)\]/i.test(t)) return 'status'
@@ -28,6 +30,7 @@ function classify(line: string): Kind {
 }
 
 const KIND_CLASS: Record<Kind, string> = {
+  gems: 'font-semibold text-sky-400 [&_*]:!text-sky-400',
   error: 'text-destructive',
   script: 'text-info',
   status: 'text-muted-foreground',

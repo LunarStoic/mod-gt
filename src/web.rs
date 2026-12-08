@@ -345,6 +345,7 @@ enum CmdRequest {
     Disconnect,
     Reconnect,
     AcceptAccess,
+    RefreshProfile,
     Warp { name: String, id: String },
 }
 
@@ -455,6 +456,7 @@ async fn bot_cmd(
         CmdRequest::Disconnect => BotCommand::Disconnect,
         CmdRequest::Reconnect => BotCommand::Reconnect,
         CmdRequest::AcceptAccess => BotCommand::AcceptAccess,
+        CmdRequest::RefreshProfile => BotCommand::RefreshProfile,
         CmdRequest::Warp { name, id } => BotCommand::Warp { name, id },
     };
     if s.manager.lock().unwrap().send_cmd(id, cmd) {

@@ -1,0 +1,225 @@
+-- Auto RESTOCK of vending machines. For every vending machine in the world that already holds an item, the bot walks next
+-- to it, wrenches it, presses the "Add Stock" button and adds what it carries of THAT SAME item (the machine's own item).
+-- NOTE: the exact 5.62 vending dialog has not been seen yet, so the script is DATA DRIVEN: it reads the buttons and text
+-- fields from the dialog the game sends and prints every dialog it gets. DRY_RUN = true (default) sends NOTHING: it only
+-- prints what it would answer. Run it once in dry-run on one machine, check the log, then set DRY_RUN = false.
+-- It never touches the price, never empties a machine, never uses trash/drop, never stocks locks (242/1796/7188/11550)
+-- or worn items. No file functions. ToS note: use a secondary account only.
+-- ===== Settings =====
+local DRY_RUN      = true     -- true = print only; false = really send the answers
+local TARGET_WORLD = "9A6F"       -- world with the vending machines; "" = current world
+local MAX_MACHINES = 0        -- 0 = all machines; otherwise only the first N (use 1 for the first real test)
+local KEEP         = 0        -- keep this many of the item in the backpack
+local MAX_ADD      = 200      -- never add more than this to one machine in one go
+local WALK_DELAY_MS = 100
+local LOCK_IDS     = { [242] = true, [1796] = true, [7188] = true, [11550] = true }
+
+local bot = getBot()
+bot.walk_delay = WALK_DELAY_MS
+bot:setAutoCollect(false)
+
+-- ===== World =====
+local WORLD = TARGET_WORLD:upper()
+if WORLD ~= "" and not (bot.status == "in_game" and bot:isInWorld(WORLD)) then
+  for attempt = 1, 5 do
+    if bot.status == "in_game" then
+      print("Entering " .. WORLD .. " (" .. attempt .. "/5)")
+      bot:warp(WORLD)
+      for _ = 1, 20 do
+        sleep(1000)
+        if bot.status == "in_game" and bot:isInWorld(WORLD) then break end
+      end
+      if bot:isInWorld(WORLD) then break end
+    else
+      sleep(2000)
+    end
+  end
+end
+if bot.status ~= "in_game" or not bot:isInWorld() then print("The bot is not in a world.") return end
+
+-- ===== Dialog capture =====
+local lastDialog, console = nil, nil
+addEvent(Event.variantlist, function(vl, net_id)
+  pcall(function()
+    local fn = vl:get(0):getString()
+    if fn == "OnDialogRequest" then lastDialog = tostring(vl:get(1):getString() or "")
+    elseif fn == "OnConsoleMessage" or fn == "OnTextOverlay" then
+      console = tostring(vl:get(1):getString() or ""):gsub("`.", "")
+      print("[Server] " .. console)
+    end
+  end)
+end)
+
+local function waitDialog(seconds)
+  lastDialog = nil
+  for _ = 1, math.floor(seconds / 0.1) do
+    listenEvents(0.1)
+    if lastDialog then return lastDialog end
+  end
+  return nil
+end
+
+-- Parses a dialog: name (end_dialog), embedded data, buttons {name,label}, text inputs {name,label,default}.
+local function parse(text)
+  local d = { name = nil, embed = {}, buttons = {}, inputs = {}, raw = text }
+  for line in (text .. "\n"):gmatch("(.-)\r?\n") do
+    local n = line:match("^end_dialog|([^|]*)|")
+    if n then d.name = n end
+    local k, v = line:match("^embed_data|([^|]*)|(.*)$")
+    if k then d.embed[#d.embed + 1] = { k, v } end
+    local bn, bl = line:match("^add_button|([^|]*)|([^|]*)|")
+    if bn then d.buttons[#d.buttons + 1] = { bn, (bl:gsub("`.", "")) } end
+    local tn, tl, td = line:match("^add_text_input|([^|]*)|([^|]*)|([^|]*)|")
+    if tn then d.inputs[#d.inputs + 1] = { tn, (tl:gsub("`.", "")), td } end
+  end
+  return d
+end
+
+local function show(d, title)
+  print("[" .. title .. "] name=" .. tostring(d.name))
+  for _, e in ipairs(d.embed) do print("   embed " .. e[1] .. " = " .. e[2]) end
+  for _, b in ipairs(d.buttons) do print("   button '" .. b[1] .. "' label '" .. b[2] .. "'") end
+  for _, i in ipairs(d.inputs) do print("   input '" .. i[1] .. "' label '" .. i[2] .. "' default '" .. i[3] .. "'") end
+end
+
+-- builds "action|dialog_return" text; `fields` = ordered list of {key, value}
+local function answer(d, fields)
+  local t = "action|dialog_return\ndialog_name|" .. tostring(d.name) .. "\n"
+  for _, e in ipairs(d.embed) do t = t .. e[1] .. "|" .. e[2] .. "\n" end
+  for _, f in ipairs(fields) do t = t .. f[1] .. "|" .. f[2] .. "\n" end
+  return t
+end
+
+local function send(text)
+  if DRY_RUN then print("[DRY RUN] would send:\n" .. text) return false end
+  bot:sendPacket(2, text)
+  return true
+end
+
+-- ===== Machines =====
+local function botTile()
+  local me = getLocal()
+  return math.floor(me.posx / 32), math.floor(me.posy / 32)
+end
+
+local function itemCount(id)
+  return getInventory():findItem(id)
+end
+
+local function isWorn(id)
+  for _, it in ipairs(getInventory():getItems()) do
+    if it.id == id and it.isActive then return true end
+  end
+  return false
+end
+
+local w = bot:getWorld()
+local W = w.x or 100
+local machines = {}
+for y = 0, (w.y or 60) - 1 do
+  for x = 0, W - 1 do
+    local t = w:getTile(x, y)
+    if t and t.fg ~= 0 and t:hasExtra() then
+      local ex = t:getExtra()
+      if ex and ex.type == "vending" and (ex.item_id or 0) > 0 then
+        machines[#machines + 1] = { x = x, y = y, item = ex.item_id, price = ex.price }
+      end
+    end
+  end
+end
+print(#machines .. " vending machine(s) with an item. DRY_RUN=" .. tostring(DRY_RUN))
+
+-- Stand within REACH tiles of the machine (machines in a row have no free tile left/right, so tiles above, below and
+-- diagonal are used too). Already close enough = no walking. Tries the nearest free tiles first.
+local REACH = 2
+local function standNextTo(m)
+  local bx, by = botTile()
+  if math.max(math.abs(bx - m.x), math.abs(by - m.y)) <= REACH then return true end
+  local spots = {}
+  for dy = -REACH, REACH do
+    for dx = -REACH, REACH do
+      local sx, sy = m.x + dx, m.y + dy
+      if (dx ~= 0 or dy ~= 0) and sx >= 0 and sy >= 0 and sx < W then
+        local t = w:getTile(sx, sy)
+        if t and t.fg == 0 then spots[#spots + 1] = { sx, sy, math.abs(dx) + math.abs(dy) } end
+      end
+    end
+  end
+  table.sort(spots, function(a, b) return a[3] < b[3] end)
+  for i, s in ipairs(spots) do
+    if i > 8 then break end
+    bot:findPath(s[1], s[2])
+    listenEvents(0.3)
+    bx, by = botTile()
+    if math.max(math.abs(bx - m.x), math.abs(by - m.y)) <= REACH then return true end
+  end
+  print("   no reachable free tile within " .. REACH .. " tiles (" .. #spots .. " free tiles seen).")
+  return false
+end
+
+local done, added = 0, 0
+for _, m in ipairs(machines) do
+  if MAX_MACHINES > 0 and done >= MAX_MACHINES then break end
+  local name = (getInfo(m.item) or {}).name or tostring(m.item)
+  local have = itemCount(m.item) - KEEP
+  if LOCK_IDS[m.item] then
+    print(m.x .. "," .. m.y .. ": holds a lock (" .. name .. "), skipped (locks are never moved).")
+  elseif isWorn(m.item) then
+    print(m.x .. "," .. m.y .. ": " .. name .. " is worn, skipped.")
+  elseif have <= 0 then
+    print(m.x .. "," .. m.y .. ": none of " .. name .. " in the backpack, skipped.")
+  elseif not standNextTo(m) then
+    print(m.x .. "," .. m.y .. ": could not walk next to it, skipped.")
+  else
+    done = done + 1
+    local amount = math.min(have, MAX_ADD)
+    print("Machine " .. m.x .. "," .. m.y .. " (" .. name .. "), adding up to " .. amount)
+    bot:wrench(m.x, m.y)
+    local text = waitDialog(4)
+    if not text then
+      print("   no dialog arrived (not the owner / too far?), skipped.")
+    else
+      local d = parse(text)
+      show(d, "Dialog 1")
+      -- the "Add Stock" button: label or name contains "stock"/"add", but not pull/empty/remove/take
+      local btn
+      for _, b in ipairs(d.buttons) do
+        local s = (b[1] .. " " .. b[2]):lower()
+        if (s:find("stock", 1, true) or s:find("restock", 1, true)) and not (s:find("pull", 1, true) or s:find("empty", 1, true)
+            or s:find("remove", 1, true) or s:find("take", 1, true)) then btn = b break end
+      end
+      if not btn then
+        print("   no 'Add Stock' button in this dialog. Send the lines above to Claude.")
+      else
+        local before = itemCount(m.item)
+        if send(answer(d, { { "buttonClicked", btn[1] } })) then
+          local text2 = waitDialog(4)
+          if text2 then
+            local d2 = parse(text2)
+            show(d2, "Dialog 2")
+            -- an amount field? answer with the amount; otherwise only report
+            local field
+            for _, i in ipairs(d2.inputs) do
+              local s = (i[1] .. " " .. i[2]):lower()
+              if s:find("count") or s:find("amount") or s:find("how many") or s:find("quantity") or s:find("stock") then field = i break end
+            end
+            if field then
+              send(answer(d2, { { field[1], tostring(amount) } }))
+              listenEvents(1)
+            else
+              print("   second dialog has no amount field; not answering it. Send the lines above to Claude.")
+            end
+          end
+          local after = itemCount(m.item)
+          if after < before then
+            added = added + (before - after)
+            print("   added " .. (before - after) .. " x " .. name)
+          else
+            print("   backpack count unchanged (" .. after .. "), nothing was added.")
+          end
+        end
+      end
+    end
+  end
+end
+print("Done. Machines handled: " .. done .. ", items added in total: " .. added .. (DRY_RUN and " (dry run: nothing was sent)" or ""))

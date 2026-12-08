@@ -89,6 +89,98 @@ pub struct TrackInfo {
     pub awesomeness:     u32,
 }
 
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct ProfileEffect {
+    pub name:    String,
+    pub item_id: u32,
+}
+
+/// What the game shows when the bot wrenches itself (level, active effects, account texts).
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct ProfileInfo {
+    pub name:       String,
+    pub level:      u32,
+    pub xp:         u64,
+    pub xp_next:    u64,
+    pub effects:    Vec<ProfileEffect>,
+    /// Plain info lines (backpack slots, current world, total time played, ...).
+    pub lines:      Vec<String>,
+    /// Unix seconds when the dialog was received.
+    pub updated_at: u64,
+}
+
+fn strip_colors(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parses the wrench dialog of the bot itself. Returns None when `text` is not that dialog
+/// (another player's profile, a different dialog, or a different netID).
+pub fn parse_profile_dialog(text: &str, own_net_id: u32) -> Option<ProfileInfo> {
+    if !text.contains("add_popup_name|WrenchMenu") {
+        return None;
+    }
+    let mut net_ok = false;
+    let mut profile = ProfileInfo::default();
+    let mut in_effects = false;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let parts: Vec<&str> = line.split('|').collect();
+        match parts.first().copied().unwrap_or("") {
+            "embed_data" if parts.get(1) == Some(&"netID") => {
+                if parts.get(2).and_then(|v| v.parse::<u32>().ok()) == Some(own_net_id) {
+                    net_ok = true;
+                }
+            }
+            "add_player_info" => {
+                profile.name = strip_colors(parts.get(1).copied().unwrap_or(""));
+                profile.level = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                profile.xp = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                profile.xp_next = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+            "add_textbox" => {
+                let t = strip_colors(parts.get(1).copied().unwrap_or("")).trim().to_string();
+                if t.starts_with("Active effects") {
+                    in_effects = true;
+                } else {
+                    in_effects = false;
+                    if !t.is_empty() {
+                        profile.lines.push(t);
+                    }
+                }
+            }
+            "add_smalltext" => {
+                let t = strip_colors(parts.get(1).copied().unwrap_or("")).trim().to_string();
+                if !t.is_empty() {
+                    profile.lines.push(t);
+                }
+            }
+            "add_label_with_icon" if in_effects => {
+                let name = strip_colors(parts.get(2).copied().unwrap_or("")).trim().to_string();
+                if !name.is_empty() {
+                    profile.effects.push(ProfileEffect {
+                        name,
+                        item_id: parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if !net_ok {
+        return None;
+    }
+    Some(profile)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BotDelays {
     pub place_ms:             u64,
@@ -136,6 +228,8 @@ pub struct BotState {
     /// Configurable delays for bot actions.
     pub delays: BotDelays,
     pub track_info: Option<TrackInfo>,
+    /// Result of the last wrench on the bot itself (active effects etc.).
+    pub profile: Option<ProfileInfo>,
     /// Whether the run loop should auto-collect nearby dropped items.
     pub auto_collect: bool,
     /// Auto-collect half-extent in tiles (1–5): axis-aligned square |Δx|,|Δy| ≤ tiles×32 px.
@@ -179,6 +273,7 @@ impl Default for BotState {
             ping_ms: 0,
             delays: BotDelays::default(),
             track_info: None,
+            profile: None,
             auto_collect: true,
             collect_radius_tiles: 3,
             collect_blacklist: Vec::new(),
@@ -221,6 +316,8 @@ pub enum BotCommand {
     SetAutoReconnect { enabled: bool },
     SaveScript { content: String },
     AcceptAccess,
+    /// Wrench the bot itself to refresh `BotState::profile`.
+    RefreshProfile,
 }
 
 pub type CmdSender   = mpsc::Sender<BotCommand>;

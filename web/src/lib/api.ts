@@ -128,12 +128,31 @@ export interface BotState {
     global_playtime: number;
     awesomeness: number;
   } | null;
+  /** Result of the last wrench on the bot itself. */
+  profile?: ProfileInfo | null;
   auto_collect: boolean;
   collect_radius_tiles: number;
   collect_blacklist: number[];
   auto_reconnect: boolean;
   /** Script saved with the bot on the server (empty when none). */
   script?: string;
+}
+
+export interface ProfileEffect {
+  name: string;
+  item_id: number;
+}
+
+/** What the game shows when the bot wrenches itself. */
+export interface ProfileInfo {
+  name: string;
+  level: number;
+  xp: number;
+  xp_next: number;
+  effects: ProfileEffect[];
+  lines: string[];
+  /** Unix seconds when the dialog was received. */
+  updated_at: number;
 }
 
 export interface SpawnBotBody {
@@ -192,6 +211,7 @@ export type BotCmd =
   | { type: "reconnect" }
   | { type: "set_collect_config"; radius_tiles: number; blacklist: number[] }
   | { type: "accept_access" }
+  | { type: "refresh_profile" }
   | { type: "warp"; name: string; id: string };
 
 export interface ProxyTestRequest {

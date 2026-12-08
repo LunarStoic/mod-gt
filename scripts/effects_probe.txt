@@ -1,0 +1,35 @@
+-- PROBE ONLY: finds where the game reports the bot's ACTIVE EFFECTS (e.g. "Malady: Gems Cut").
+-- It wrenches the bot itself and prints the dialog the game sends back, plus every console / overlay message for a few
+-- seconds. It changes NOTHING (no drop, no trash, no place, no file functions).
+-- Run it with the bot standing in any world (best while the malady is active), then send the "[Dialog]" and "[Server]"
+-- lines to Claude. The text decides whether the dashboard can show the status.
+
+local WAIT_S = 4
+
+local bot = getBot()
+if bot.status ~= "in_game" or not bot:isInWorld() then
+  print("The bot is not in a world. Enter any world first.")
+  return
+end
+
+local dialogs = 0
+addEvent(Event.variantlist, function(vl, net_id)
+  pcall(function()
+    local fn = vl:get(0):getString()
+    if fn == "OnDialogRequest" then
+      dialogs = dialogs + 1
+      print("[Dialog #" .. dialogs .. "] " .. tostring(vl:get(1):getString()):gsub("\n", " / "))
+    elseif fn == "OnTextOverlay" or fn == "OnConsoleMessage" or fn == "OnTalkBubble" then
+      print("[Server " .. fn .. "] " .. tostring(vl:get(1):getString()))
+    end
+  end)
+end)
+
+local me = getLocal()
+print("Wrenching myself (net id " .. tostring(me.netid) .. ")...")
+bot:wrenchPlayer(me.netid)
+listenEvents(WAIT_S)
+if dialogs == 0 then
+  print("No dialog arrived. Try again while standing still in a world, or tell Claude what you see when you wrench yourself in the game.")
+end
+print("Probe done. Nothing was changed.")
