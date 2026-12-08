@@ -48,6 +48,9 @@ local COLLECT_RADIUS   = 1.5    -- pickup radius in tiles for objects that lie o
 local OBJ_Y_BIAS       = 8      -- object tile y = floor((pixel y + OBJ_Y_BIAS) / 32) + OBJ_DY. Items rest about 1 pixel ABOVE the tile edge
                                -- (measured: bot y 672 = tile 21, pack y 671), so plain rounding down puts them one tile too high.
 local OBJ_DY           = 0      -- extra whole-tile correction, normally 0
+local PICKUP_RADIUS_TILES = 5   -- in the TARGET world the bot takes the pack (PACK_ID only, nothing else) from every pile within this many
+                               -- tiles, like an item-specific auto-collect (Mori's built-in auto-collect cannot filter by item, so it stays
+                               -- OFF). In the DEPOT world nothing is ever collected. 0 = only the pile the bot stands on.
 local FULL_MARGIN      = 10     -- the backpack is "full" with this many free slots left or fewer -> drop ALL seeds at the depot
 local MAX_TRIES        = 3      -- pickup attempts per pile before it is skipped
 local TOPUP_BELOW      = 150    -- standing on the pile: take more packs of that tile while the backpack holds fewer than this
@@ -472,9 +475,9 @@ end
 
 -- DROP MODE: while the bot is on its way to / at the depot nothing may be picked up, no matter what lies on the way
 -- (items or seeds). Every pickup of this script goes through collectRequest, which refuses in drop mode.
-local function collectRequest(oid)
+local function collectRequest(oid, radiusTiles)
   if dropMode then return false end
-  bot:collectObject(oid, COLLECT_RADIUS)
+  bot:collectObject(oid, radiusTiles or COLLECT_RADIUS)
   return true
 end
 
@@ -588,13 +591,27 @@ end
 local function topUpFromTile()
   if dropMode or getInventory():findItem(pack) >= TOPUP_BELOW then return 0 end
   local bx, by = botTile()
+  local me = getLocal()
   local n = 0
+  local others = nil                              -- other players, read only when a pack outside the own tile is a candidate
   for _, o in ipairs(getObjects()) do
-    if o.id == pack and onTile(o, bx, by) then
-      if not getInventory():canCollect(pack) then break end
-      if getInventory():findItem(pack) + (o.count or 1) <= PILE_STACK_MAX then   -- only objects that still fit under the 200 cap
-        collectRequest(o.oid)
-        n = n + 1
+    if o.id == pack then
+      local own = onTile(o, bx, by)
+      local dx, dy = o.x - me.posx, o.y - me.posy
+      local near = (dx * dx + dy * dy) <= (PICKUP_RADIUS_TILES * 32) ^ 2
+      if own or near then
+        if not getInventory():canCollect(pack) then break end
+        local fits = getInventory():findItem(pack) + (o.count or 1) <= PILE_STACK_MAX   -- still under the 200 cap
+        local free = true
+        if fits and not own then                   -- a pile next to ours: not when another player is working on it
+          others = others or otherPlayers()
+          local ox, oy = objTile(o)
+          free = playersNear(others, ox, oy) == 0
+        end
+        if fits and free then
+          collectRequest(o.oid, own and COLLECT_RADIUS or PICKUP_RADIUS_TILES)
+          n = n + 1
+        end
       end
     end
   end
