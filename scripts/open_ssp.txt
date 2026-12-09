@@ -31,13 +31,13 @@
 --   or anything wearable, and has no file functions. Single bot only.
 
 -- ===== Settings =====
-local TARGET_WORLD     = "yuqassp02"    -- world to go to first, e.g. "MYWORLD" (nil = the world the bot is in now)
+local TARGET_WORLD     = "YUQASSP02"    -- world to go to first, e.g. "MYWORLD" (nil = the world the bot is in now)
 local PACK_NAME        = "Small Seed Pack"
 local PACK_ID          = 5706    -- item id of the pack (nil = look it up by PACK_NAME)
 local OPEN_METHOD      = "self" -- "self" = click the pack on the bot itself (place on its own tile), "use" = activate item
-local START_DROP_AT    = 150    -- before going to a pile: a seed stack this big in the backpack -> drop round first
-local DROP_AT          = 150    -- while opening packs: a seed stack this big starts a drop round (nothing is dropped before)
-local DROP_OTHERS_OVER = 120    -- in a drop round every seed stack above this is dropped
+local START_DROP_AT    = 200    -- before going to a pile: a seed stack this big in the backpack -> drop round first
+local DROP_AT          = 200    -- while opening packs: a seed stack this big starts a drop round (nothing is dropped before)
+local DROP_OTHERS_OVER = 179    -- in a drop round every seed stack ABOVE this is dropped = only stacks of 180 or more (smaller ones stay)
 local DEPOT_WORLD      = "ZRQAA"      -- world with the display boxes (REQUIRED for dropping), e.g. "MYDEPOT"
 local BOX_NAME         = "display box"   -- item name (lower case) that marks a display box in that world
 
@@ -48,13 +48,14 @@ local COLLECT_RADIUS   = 1.5    -- pickup radius in tiles for objects that lie o
 local OBJ_Y_BIAS       = 8      -- object tile y = floor((pixel y + OBJ_Y_BIAS) / 32) + OBJ_DY. Items rest about 1 pixel ABOVE the tile edge
                                -- (measured: bot y 672 = tile 21, pack y 671), so plain rounding down puts them one tile too high.
 local OBJ_DY           = 0      -- extra whole-tile correction, normally 0
-local PICKUP_RADIUS_TILES = 5   -- in the TARGET world the bot takes the pack (PACK_ID only, nothing else) from every pile within this many
-                               -- tiles, like an item-specific auto-collect (Mori's built-in auto-collect cannot filter by item, so it stays
-                               -- OFF). In the DEPOT world nothing is ever collected. 0 = only the pile the bot stands on.
+-- No auto-collect and no radius pickup: the bot stands ON one pile (like pnb.txt) and only takes the packs of ITS OWN tile.
+local PICKUP           = true   -- (test result: with false NO pack ever reaches the backpack, so it must stay true) false = the script sends NO pickup request at all: it only stands on the pile and waits WAIT_PACKS_S seconds
+                               -- to see whether packs reach the backpack by themselves. true = ask for the packs of the own tile (collectObject).
+local WAIT_PACKS_S     = 6      -- (PICKUP = false) how long to wait for packs to appear in the backpack before the pile is skipped
 local FULL_MARGIN      = 10     -- the backpack is "full" with this many free slots left or fewer -> drop ALL seeds at the depot
 local MAX_TRIES        = 3      -- pickup attempts per pile before it is skipped
 local TOPUP_BELOW      = 150    -- standing on the pile: take more packs of that tile while the backpack holds fewer than this
-local PLACE_DELAY_MS   = 300    -- the bot's wait after each "click" on a pack (nil = leave as it is, the default is 500). LOWER = FASTER, but
+local PLACE_DELAY_MS   = 120    -- the bot's wait after each "click" on a pack (nil = leave as it is, the default is 500). LOWER = FASTER, but
                                -- too low can make the server disconnect the bot: raise it again if "Error connecting" shows up
 local OPEN_TIMEOUT_S   = 3      -- how long to wait for the server to confirm ONE pack (it returns as soon as the pack count drops)
 local LOG_EVERY        = 5      -- the detail line (position, kinds, closest to 200) is printed every this many packs (1 = every pack)
@@ -272,10 +273,15 @@ end
 
 -- Show what the game says (a pack that needs a dialog tells you here).
 lastNotice = nil
+lastBubble = nil                                  -- the last speech bubble text (the game says "backpack full" etc. this way)
 addEvent(Event.variantlist, function(vl, net_id)
   local fn = vl:get(0):getString()
   if fn == "OnTextOverlay" or fn == "OnConsoleMessage" then
     lastNotice = vl:get(1):getString()
+  end
+  if fn == "OnTalkBubble" then
+    local okB, txt = pcall(function() return vl:get(2):getString() end)
+    if okB and txt and txt ~= "" then lastBubble = txt end
   end
   if vl:get(0):getString() == "OnDialogRequest" then
     local text = vl:get(1):getString()
@@ -381,6 +387,8 @@ end
 
 -- ===== Step 2 + 3: the pile with the fewest packs, pick up what lies on its tile only =====
 local skipped = {}                                -- "x,y" of piles that could not be picked up
+local PICKUP_FAIL_LIMIT = 3      -- piles in a row where the server never answered a pickup (and nothing was ever picked up): stop with a clear message
+local pickupFails, pickedEver = 0, false
 
 -- ===== Other players / other bots (same rule as pnb.txt: never work on top of someone else) =====
 local PLAYER_GAP       = 2      -- a pile is not used while another player stands closer than this many tiles to it
@@ -476,7 +484,7 @@ end
 -- DROP MODE: while the bot is on its way to / at the depot nothing may be picked up, no matter what lies on the way
 -- (items or seeds). Every pickup of this script goes through collectRequest, which refuses in drop mode.
 local function collectRequest(oid, radiusTiles)
-  if dropMode then return false end
+  if dropMode or not PICKUP then return false end
   bot:collectObject(oid, radiusTiles or COLLECT_RADIUS)
   return true
 end
@@ -531,16 +539,36 @@ local function collectPile(pile)
     print("[diag] access on the pile tile: " .. (okA and tostring(acc) or "unknown") .. ", other players in the world: " .. #others)
   end
   local before = getInventory():findItem(pack)
+  if not PICKUP then
+    -- no pickup request: just stand here and see whether packs arrive by themselves
+    for _ = 1, WAIT_PACKS_S * 10 do
+      if getInventory():findItem(pack) > 0 then break end
+      listenEvents(0.1)
+    end
+    local held = getInventory():findItem(pack)
+    if held <= 0 then
+      print("Standing on the pile at " .. key .. " for " .. WAIT_PACKS_S .. "s: NO pack reached the backpack without a pickup request. "
+        .. "Set PICKUP = true to ask for them, or this pile is skipped.")
+      skipped[key] = true
+      return true
+    end
+    print("Standing on the pile at " .. key .. ": " .. held .. " pack(s) in the backpack without any pickup request.")
+    return true
+  end
   if before >= TOPUP_BELOW then
     -- the backpack already holds plenty of packs (e.g. left over from an earlier run): do not ask for more now, open these
     -- first; the rest of the pile is taken by topUpFromTile as soon as the count drops below TOPUP_BELOW
     print("Standing on the pile at " .. key .. ": the backpack already holds " .. before .. " pack(s), opening those first.")
     return true
   end
+  print("Asking for the packs on this tile (backpack holds " .. before .. ", slots " .. getInventory().itemcount .. "/" .. getInventory().slotcount .. ")...")
+  local noAnswer, giveUp = 0, false                -- 2 objects in a row without any answer = this pile cannot be picked up, do not waste more time
   for attempt = 1, MAX_TRIES do
+    if giveUp then break end
     local bx, by = botTile()
     local any = false
     for _, o in ipairs(getObjects()) do
+      if giveUp then break end
       if o.id == pack and onTile(o, bx, by) then
         any = true
         if not getInventory():canCollect(pack) then
@@ -554,7 +582,13 @@ local function collectPile(pile)
           listenEvents(0.1)
           if getInventory():findItem(pack) > have then break end
         end
-        if getInventory():findItem(pack) <= have then
+        if getInventory():findItem(pack) > have then
+          noAnswer = 0
+          print("  pickup of object " .. tostring(o.oid) .. " OK: +" .. (getInventory():findItem(pack) - have) .. " pack(s), now "
+            .. getInventory():findItem(pack) .. " in the backpack")
+        else
+          noAnswer = noAnswer + 1
+          if noAnswer >= 2 then giveUp = true end
           local inv = getInventory()
           print("  pickup of object " .. tostring(o.oid) .. " (" .. tostring(o.count or 1) .. " pack(s)) gave nothing; backpack slots "
             .. inv.itemcount .. "/" .. inv.slotcount .. ", packs held " .. getInventory():findItem(pack) .. ", dropMode " .. tostring(dropMode)
@@ -571,6 +605,12 @@ local function collectPile(pile)
       if o.id == pack and onTile(o, bx, by) then skipped[key] = true end
     end
   end                                                -- (a full backpack is not a reason: the rest is taken while opening)
+  if getInventory():findItem(pack) > before then
+    pickedEver, pickupFails = true, 0
+  elseif giveUp then
+    skipped[key] = true
+    pickupFails = pickupFails + 1
+  end
   print("Standing on the pile at " .. key .. ": +" .. (getInventory():findItem(pack) - before) .. " pack(s), "
     .. getInventory():findItem(pack) .. " in the backpack")
   return true
@@ -589,29 +629,15 @@ end
 -- While the bot stands on the pile and opens packs, the backpack empties; this takes more packs from the SAME tile
 -- (only the tile the bot stands on, only the pack) whenever the backpack holds fewer than TOPUP_BELOW of them.
 local function topUpFromTile()
-  if dropMode or getInventory():findItem(pack) >= TOPUP_BELOW then return 0 end
+  if dropMode or not PICKUP or getInventory():findItem(pack) >= TOPUP_BELOW then return 0 end
   local bx, by = botTile()
-  local me = getLocal()
   local n = 0
-  local others = nil                              -- other players, read only when a pack outside the own tile is a candidate
   for _, o in ipairs(getObjects()) do
-    if o.id == pack then
-      local own = onTile(o, bx, by)
-      local dx, dy = o.x - me.posx, o.y - me.posy
-      local near = (dx * dx + dy * dy) <= (PICKUP_RADIUS_TILES * 32) ^ 2
-      if own or near then
-        if not getInventory():canCollect(pack) then break end
-        local fits = getInventory():findItem(pack) + (o.count or 1) <= PILE_STACK_MAX   -- still under the 200 cap
-        local free = true
-        if fits and not own then                   -- a pile next to ours: not when another player is working on it
-          others = others or otherPlayers()
-          local ox, oy = objTile(o)
-          free = playersNear(others, ox, oy) == 0
-        end
-        if fits and free then
-          collectRequest(o.oid, own and COLLECT_RADIUS or PICKUP_RADIUS_TILES)
-          n = n + 1
-        end
+    if o.id == pack and onTile(o, bx, by) then      -- only the packs lying on the tile the bot stands on
+      if not getInventory():canCollect(pack) then break end
+      if getInventory():findItem(pack) + (o.count or 1) <= PILE_STACK_MAX then   -- still under the 200 cap
+        collectRequest(o.oid, COLLECT_RADIUS)
+        n = n + 1
       end
     end
   end
@@ -747,14 +773,79 @@ local function standAtPile(t)
   return false
 end
 
+-- FREE TILE: when the server says "find an emptier spot" the bot does not go on to the next pile, it looks for the nearest
+-- EMPTY tile (no object on it, empty air, solid ground below, not a display box pile / its standing tile), stands ON it and
+-- drops there. A tile that refuses too is remembered (freeBad) and the next nearest one is used, at most 6 tiles.
+local freeBad = {}                                -- "x,y" of free tiles that refused a drop in this round
+local function dropOnFreeTile(id, amount)
+  local w = bot:getWorld()
+  local width = w.x or 100
+  local taken = {}
+  for _, o in ipairs(getObjects()) do
+    local ox, oy = objTile(o)
+    taken[ox .. "," .. oy] = true
+  end
+  local avoid = {}
+  for _, p in ipairs(pileList) do
+    avoid[p.x .. "," .. p.y] = true
+    for _, s in ipairs(p.stands) do avoid[s.sx .. "," .. p.y] = true end
+  end
+  for attempt = 1, 6 do
+    local bx, by = botTile()
+    local best, bestD
+    for y = math.max(0, by - 8), math.min(59, by + 8) do
+      for x = math.max(0, bx - 20), math.min(width - 1, bx + 20) do
+        local key = x .. "," .. y
+        if not taken[key] and not freeBad[key] and not avoid[key] then
+          local t, below = w:getTile(x, y), w:getTile(x, y + 1)
+          if t and t.fg == 0 and below and below.fg ~= 0 then
+            local d = (x - bx) ^ 2 + (y - by) ^ 2
+            if not bestD or d < bestD then best, bestD = { x = x, y = y, key = key }, d end
+          end
+        end
+      end
+    end
+    if not best then
+      print("  no free tile found near the bot.")
+      return false
+    end
+    if not reachable(best.x, best.y) or not standOn(best.x, best.y) then
+      freeBad[best.key] = true
+    else
+      local okd = dropHere(id, amount)
+      if okd then
+        print("  dropped " .. amount .. " x " .. itemName(id) .. " on the free tile " .. best.key)
+        return true
+      end
+      freeBad[best.key] = true
+      taken[best.key] = true
+      if not tostring(lastNotice or ""):lower():find("emptier", 1, true) then
+        sleep(3000)                               -- no explicit answer: probably the connection, check it
+        guard(true)
+      end
+    end
+  end
+  return false
+end
+
 -- Drops one whole seed stack pile by pile. false when the piles run out or cannot be reached.
+local fullPiles = {}                            -- piles the server refused ("emptier spot"): remembered for the whole drop round, never tested again
+local fullRetried = false                         -- set when all piles were refused and the list was cleared once (reset every round)
+
 local function dropStackPiles(s)
   local remaining = math.min(s.count, getInventory():findItem(s.id))
-  local bad = {}
+  local bad = fullPiles                           -- shared between all stacks of the round
   local retries = {}
   for _ = 1, 200 do
     if remaining <= 0 then return true end
     local tile, room = pickTarget(s.id, bad)
+    if not tile and next(bad) and not fullRetried then
+      -- every pile was refused once: forget the list ONE time (something may have changed), then try again
+      fullRetried = true
+      for k in pairs(bad) do bad[k] = nil end
+      print("  all piles were refused, trying them again once.")
+      tile, room = pickTarget(s.id, bad)
+    end
     if not tile then
       print("The depot is FULL: " .. remaining .. " x " .. itemName(s.id) .. " could not be dropped, stopping.")
       return false
@@ -776,8 +867,15 @@ local function dropStackPiles(s)
         local said = tostring(lastNotice or ""):lower()
         if said:find("emptier", 1, true) then
           -- an explicit answer of the server (not a connection problem): this spot is full, retrying cannot help
-          print("  the server says this spot is full (" .. tostring(lastNotice) .. "), skipping pile " .. key)
+          print("  the server says this spot is full (" .. tostring(lastNotice) .. "), dropping on a free tile instead")
           bad[key] = true
+          local beforeF = getInventory():findItem(s.id)
+          if dropOnFreeTile(s.id, amount) then
+            listenEvents(0.4)
+            local tookF = beforeF - getInventory():findItem(s.id)
+            if tookF < 1 then tookF = amount end
+            remaining = remaining - tookF
+          end
           goto continueDrop
         end
         -- A lost connection is only noticed after the ENet timeout, so wait a bit BEFORE checking the status;
@@ -824,6 +922,125 @@ local function goWorld(name)
   return true
 end
 
+-- DROP PLAN: the whole drop is decided ONCE on arrival, from the state of every pile (what lies on it now, how many kinds it
+-- holds): each seed stack is split over the piles ("this much on that pile"), same-kind piles first (filled to 200), then piles
+-- with room for a new kind, nearest to the door first. Then the bot visits each pile ONCE and drops everything planned for it.
+-- Nothing is tried pile by pile any more. Only when the server still refuses a pile ("emptier spot" = full) the part that
+-- did not fit goes through dropStackPiles (the old pile-by-pile search) with that pile marked as full.
+local function planAndDrop(todo)
+  local st = pileState()
+  local sim = {}                                  -- "x,y" -> { per = {id=count}, kinds }
+  for _, t in ipairs(pileList) do
+    local key = t.x .. "," .. t.y
+    local per, kinds = {}, 0
+    local p = st[key]
+    if p then
+      for id, n in pairs(p.per) do per[id] = n end
+      kinds = p.kinds
+    end
+    sim[key] = { per = per, kinds = kinds }
+  end
+  local plan, left = {}, {}                       -- plan: "x,y" -> list of { id, n };  left: what fits on no pile
+  for _, s in ipairs(todo) do
+    local rem = math.min(s.count, getInventory():findItem(s.id))
+    for pass = 1, 2 do
+      for _, t in ipairs(pileList) do
+        if rem <= 0 then break end
+        local key = t.x .. "," .. t.y
+        local c = sim[key]
+        local have = c.per[s.id]
+        local take = 0
+        if pass == 1 then
+          if have and have < PILE_STACK_MAX then take = math.min(rem, PILE_STACK_MAX - have) end
+        elseif not have and c.kinds < MAX_KINDS_PER_PILE then
+          take = math.min(rem, PILE_STACK_MAX)
+          c.kinds = c.kinds + 1
+        end
+        if take > 0 then
+          c.per[s.id] = (have or 0) + take
+          rem = rem - take
+          plan[key] = plan[key] or {}
+          plan[key][#plan[key] + 1] = { id = s.id, n = take }
+        end
+      end
+    end
+    if rem > 0 then left[#left + 1] = { id = s.id, count = rem } end
+  end
+
+  local nDrops, nPiles = 0, 0
+  for _, list in pairs(plan) do nPiles = nPiles + 1; nDrops = nDrops + #list end
+  print("Drop plan: " .. nDrops .. " drop(s) on " .. nPiles .. " pile(s)" .. (#left > 0 and (", " .. #left .. " stack(s) fit nowhere") or "") .. ".")
+
+  local refused = {}                              -- parts that were refused: { id, count }
+  for _, t in ipairs(pileList) do                 -- nearest piles first (pileList is sorted), each pile visited once
+    local key = t.x .. "," .. t.y
+    local list = plan[key]
+    if list then
+      if standAtPile(t) then
+        local movedAway = false                   -- true once the bot left the pile to drop on a free tile
+        for _, d in ipairs(list) do
+          local amount = math.min(d.n, getInventory():findItem(d.id))
+          if amount > 0 then
+            local before = getInventory():findItem(d.id)
+            local okd, onFree = false, false
+            if fullPiles[key] then
+              -- this pile already said "emptier spot": no test, straight to a free tile
+              okd, onFree = dropOnFreeTile(d.id, amount), true
+              movedAway = true
+            else
+              if movedAway then standAtPile(t) movedAway = false end
+              okd = dropHere(d.id, amount)
+              local full = not okd and tostring(lastNotice or ""):lower():find("emptier", 1, true)
+              if not okd and not full then
+                sleep(6000)                       -- maybe a connection problem: wait, check, try the same drop once more
+                guard(true)
+                if standAtPile(t) then
+                  okd = dropHere(d.id, math.min(amount, getInventory():findItem(d.id)))
+                  full = not okd and tostring(lastNotice or ""):lower():find("emptier", 1, true)
+                end
+              end
+              if full then
+                print("  pile " .. key .. " says \"emptier spot\" (full): dropping on a free tile")
+                fullPiles[key] = true
+                okd, onFree = dropOnFreeTile(d.id, amount), true
+                movedAway = true
+              end
+            end
+            if okd and onFree then
+              listenEvents(0.4)
+            elseif okd then
+              listenEvents(0.4)
+              local took = before - getInventory():findItem(d.id)
+              if took < 1 then took = amount end
+              dropped[key] = dropped[key] or {}
+              dropped[key][d.id] = (dropped[key][d.id] or 0) + took
+              print("  dropped " .. took .. " x " .. itemName(d.id) .. " on pile " .. t.n .. "/" .. #pileList .. " (" .. key .. ")")
+              listenEvents(0.4)
+            else
+              print("  pile " .. key .. " refused " .. amount .. " x " .. itemName(d.id) .. " (" .. tostring(lastNotice) .. "), marked as full")
+              fullPiles[key] = true
+              refused[#refused + 1] = { id = d.id, count = amount }
+            end
+          end
+        end
+      else
+        print("  could not stand next to pile " .. key .. ", its part is planned again")
+        fullPiles[key] = true
+        for _, d in ipairs(list) do refused[#refused + 1] = { id = d.id, count = d.n } end
+      end
+    end
+  end
+
+  -- what was refused or fitted nowhere: the old search, with the refused piles already marked as full
+  for _, list in ipairs({ refused, left }) do
+    for _, s in ipairs(list) do
+      local c = math.min(s.count, getInventory():findItem(s.id))
+      if c > 0 and not dropStackPiles({ id = s.id, count = c }) then return false end
+    end
+  end
+  return true
+end
+
 -- minOver: drop every seed stack holding MORE than this (default DROP_OTHERS_OVER; 0 = every seed stack)
 local function dropRound(minOver)
   minOver = minOver or DROP_OTHERS_OVER
@@ -834,6 +1051,7 @@ local function dropRound(minOver)
   table.sort(todo, function(a, b) return a.count > b.count end)
   if #todo == 0 then return true end
   dropMode = true                                 -- NO collecting at all until the round is over
+  fullPiles, fullRetried, freeBad = {}, false, {} -- a new round starts with a clean list of refused piles / free tiles
   bot:setAutoCollect(false)
   print("Going to the depot world " .. DEPOT_WORLD .. " with " .. #todo .. " seed stack(s).")
   local ok = true
@@ -854,11 +1072,12 @@ local function dropRound(minOver)
     for i, p in ipairs(pileList) do p.n = i end
     print(#pileList .. " usable display box pile(s) in " .. DEPOT_WORLD .. ", nearest to the door (" .. sx .. "," .. sy .. ") first.")
     if #pileList == 0 then print("No pile tile found: each display box needs a free tile next to it to stand on.") ok = false end
-    for _, s in ipairs(todo) do
-      if not ok then break end
-      local name = itemName(s.id)
-      if not dropStackPiles(s) then ok = false break end
-      print("Dropped " .. s.count .. " x " .. name .. " into the depot")
+    if ok then
+      if planAndDrop(todo) then
+        print("Dropped " .. #todo .. " seed stack(s) into the depot")
+      else
+        ok = false
+      end
     end
   end
   bot:setAutoCollect(false)
@@ -885,6 +1104,7 @@ if ENABLE_DROP and (not DEPOT_WORLD or DEPOT_WORLD == "") then
 end
 
 local opened, fails, rounds = 0, 0, 0
+local zeroGains = 0                               -- packs in a row that were used up but gave no seed at all
 local stuck = false                               -- set when packs cannot be picked up because the backpack is full of seeds
 local stop = false
 local retryRounds, exitReason = 0, nil
@@ -907,6 +1127,11 @@ while not stop do
   if STOP_AFTER_PACKS and opened >= STOP_AFTER_PACKS then break end
   if not enterWorld() then break end              -- also brings the bot back after a reconnect
   guard(true)
+  if not pickedEver and pickupFails >= PICKUP_FAIL_LIMIT and getInventory():findItem(pack) <= 0 then
+    exitReason = "STOPPED: the server did not answer the pickup on " .. pickupFails .. " different piles and not one pack was ever picked up. "
+      .. "Run scripts/pickup_probe.txt on a pile and send its output; retrying here would only waste time."
+    break
+  end
 
   -- check the seeds in the backpack first: one stack at START_DROP_AT or more -> drop round before anything else
   local fullNow = stuck
@@ -916,7 +1141,10 @@ while not stop do
       rounds = rounds + 1
       print((fullNow and "The backpack is full, drop ALL seeds" or ("A seed stack holds " .. START_DROP_AT .. " or more"))
         .. " - drop round " .. rounds .. " first")
-      if not dropRound(fullNow and 0 or nil) then break end
+      if not dropRound(fullNow and 0 or nil) then
+        exitReason = "NOT FINISHED: the drop round failed (depot full / every pile refused / could not reach it), see the lines above. Seeds are still in the backpack."
+        break
+      end
     else
       print("[TEST] " .. (fullNow and "The backpack is full" or ("A seed stack holds " .. START_DROP_AT .. " or more"))
         .. ": a drop round would start here (ENABLE_DROP = false). " .. stackSummary(5))
@@ -1006,6 +1234,27 @@ while not stop do
       prevMap = seedsAfter
       local gained, gainedTotal = gainedText(seedsBefore, seedsAfter)
       print("Pack " .. opened .. " gave " .. gainedTotal .. " seed(s): " .. gained)
+      if gainedTotal == 0 then
+        -- the pack was used up but no seed arrived: the backpack cannot take a new kind of seed any more
+        zeroGains = zeroGains + 1
+        local inv = getInventory()
+        print("  WARNING: this pack gave NO seeds (slots " .. inv.itemcount .. "/" .. inv.slotcount .. ", game says: "
+          .. tostring(lastBubble or lastNotice or "nothing") .. ")")
+        if zeroGains >= 2 then
+          prevMap = nil
+          if ENABLE_DROP then
+            print("Two packs in a row gave nothing: the backpack is full, dropping ALL seeds before opening more.")
+            gotFull, dropAll = true, true
+          else
+            print("Two packs in a row gave nothing: the backpack is full, stopping (ENABLE_DROP = false).")
+            stop = true
+          end
+          zeroGains = 0
+          break
+        end
+      else
+        zeroGains = 0
+      end
       if opened % LOG_EVERY == 0 then
         local stacks, unitsAfter = seedStacks()
         local under, px, py = packsUnderBot()
@@ -1049,7 +1298,10 @@ while not stop do
   if gotFull and not stop then
     rounds = rounds + 1
     print((dropAll and "The backpack is full, drop ALL seeds" or ("A seed stack reached " .. DROP_AT)) .. ", drop round " .. rounds)
-    if not dropRound(dropAll and 0 or nil) then stop = true end
+    if not dropRound(dropAll and 0 or nil) then
+      exitReason = "NOT FINISHED: the drop round failed (depot full / every pile refused / could not reach it), see the lines above. Seeds are still in the backpack."
+      stop = true
+    end
   end
   ::nextCycle::
 end

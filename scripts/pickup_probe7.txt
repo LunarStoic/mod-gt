@@ -1,0 +1,34 @@
+-- PROBE 7 (not a worker, read-only): watches the object list for 4 minutes and prints every object that VANISHES or APPEARS.
+-- Use: the bot stands idle in the world; meanwhile the REAL game client (same world, packet capture running) picks up ONE pack.
+-- Then Mori shows which uid disappeared, which I compare with the uid in the captured request (2633 last time). Nothing is sent.
+local bot = getBot()
+local DURATION_S = 240
+
+local function snap()
+  local t = {}
+  for _, o in ipairs(getObjects()) do t[o.oid] = o end
+  return t
+end
+local function nm(o) return ((getInfo(o.id) or {}).name or tostring(o.id)) end
+
+local prev = snap()
+local n = 0
+for _ in pairs(prev) do n = n + 1 end
+print("watching " .. n .. " objects for " .. DURATION_S .. " s. Do the pickup with the real client now.")
+
+for s = 1, DURATION_S do
+  listenEvents(1)
+  local cur = snap()
+  for uid, o in pairs(prev) do
+    if not cur[uid] then
+      print(string.format("t=%ds VANISHED uid %s  %s count %s  px %.1f,%.1f", s, tostring(uid), nm(o), tostring(o.count), o.x, o.y))
+    end
+  end
+  for uid, o in pairs(cur) do
+    if not prev[uid] then
+      print(string.format("t=%ds APPEARED uid %s  %s count %s  px %.1f,%.1f", s, tostring(uid), nm(o), tostring(o.count), o.x, o.y))
+    end
+  end
+  prev = cur
+end
+print("probe 7 finished")

@@ -1,0 +1,56 @@
+-- PROBE 5 (not a worker): pickup request in the layout the REAL client uses (captured from the real game, 5.62):
+--   type 11, int_data(value) = 1, int_x = object uid, vec_x/vec_y = a position.   Mori's own request puts the uid in int_data instead.
+-- Tries the nearest pack object with the position = object (A) and position = the bot (B), stopping at the first success.
+-- It does not open, drop or trash anything (a successful pickup puts up to 200 packs in the backpack). Send the whole output back.
+local PACK_ID = 5706
+local bot = getBot()
+bot:setAutoCollect(false)
+
+local function held() return getInventory():findItem(PACK_ID) end
+local function tileOf(o) return math.floor(o.x / 32), math.floor((o.y + 8) / 32) end
+
+local me = getLocal()
+local best, bestD
+for _, o in ipairs(getObjects()) do
+  if o.id == PACK_ID then
+    local dx, dy = o.x - me.posx, o.y - me.posy
+    local d = dx * dx + dy * dy
+    if not bestD or d < bestD then best, bestD = o, d end
+  end
+end
+if not best then print("No pack object found in this world.") return end
+local px, py = tileOf(best)
+print(string.format("nearest pack object: uid %s count %s px (%.1f,%.1f) = tile %d,%d", tostring(best.oid), tostring(best.count), best.x, best.y, px, py))
+
+-- stand 1 tile beside the pile if possible (same as the position the real client had: next to the pile)
+local w = bot:getWorld()
+for _, dx in ipairs({ 1, -1, 2, -2 }) do
+  local t, below = w:getTile(px + dx, py), w:getTile(px + dx, py + 1)
+  if px + dx >= 0 and t and t.fg == 0 and below and below.fg ~= 0 then
+    bot:findPath(px + dx, py)
+    listenEvents(1)
+    break
+  end
+end
+me = getLocal()
+print(string.format("bot px %.0f,%.0f", me.posx, me.posy))
+
+local function try(label, vx, vy)
+  local p = GameUpdatePacket.new()
+  p.type = 11
+  p.int_data = 1
+  p.int_x = best.oid
+  p.vec_x = vx
+  p.vec_y = vy
+  local before = held()
+  bot:sendRaw(p)
+  listenEvents(2.5)
+  local after = held()
+  print(label .. ": packs held " .. before .. " -> " .. after .. (after > before and "   => PICKUP WORKS" or "   => nothing"))
+  return after > before
+end
+
+if not try("A (position = object)", best.x, best.y) then
+  try("B (position = bot)", me.posx, me.posy)
+end
+print("probe 5 finished")

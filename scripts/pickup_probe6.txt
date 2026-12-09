@@ -1,0 +1,16 @@
+-- PROBE 6 (not a worker, read-only): lists what Mori knows about the objects around the pile at tile 59,23
+-- (the real client picked up uid 2633 at pixel x=1891 y=738 in this world). Nothing is sent. Send the whole output back.
+local bot = getBot()
+local list = {}
+for _, o in ipairs(getObjects()) do
+  if o.x >= 1700 and o.x <= 2100 and o.y >= 700 and o.y <= 780 then list[#list + 1] = o end
+end
+table.sort(list, function(a, b) return a.oid < b.oid end)
+print("objects near the pile: " .. #list .. " (of " .. #getObjects() .. " in the world)")
+for _, o in ipairs(list) do
+  print(string.format("uid %s  %s (id %s)  count %s  flags %s  px %.1f,%.1f", tostring(o.oid), ((getInfo(o.id) or {}).name or "?"), tostring(o.id), tostring(o.count), tostring(o.flags), o.x, o.y))
+end
+local hi = 0
+for _, o in ipairs(getObjects()) do if o.oid > hi then hi = o.oid end end
+print("highest uid Mori knows: " .. hi)
+print("probe 6 finished")

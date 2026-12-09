@@ -1,0 +1,52 @@
+-- PROBE 4 (not a worker): does pickup of the pack objects work when the bot stands NEXT TO the pile instead of ON it?
+-- Every fresh drop that worked was 22-29 px from the bot; the packs that failed were 3-16 px away (bot standing on the pile).
+-- It walks to a few tiles beside the nearest pack pile and asks for ONE pack object from each place, stopping at the first success.
+-- It does not open, drop or trash anything (a successful pickup puts up to 200 packs in the backpack). Send the whole output back.
+local PACK_ID = 5706
+local bot = getBot()
+bot:setAutoCollect(false)
+
+local function held() return getInventory():findItem(PACK_ID) end
+local function tileOf(o) return math.floor(o.x / 32), math.floor((o.y + 8) / 32) end
+
+local me = getLocal()
+local best, bestD
+for _, o in ipairs(getObjects()) do
+  if o.id == PACK_ID then
+    local dx, dy = o.x - me.posx, o.y - me.posy
+    local d = dx * dx + dy * dy
+    if not bestD or d < bestD then best, bestD = o, d end
+  end
+end
+if not best then print("No pack object found in this world.") return end
+local px, py = tileOf(best)
+print(string.format("nearest pack object: uid %s count %s px (%.1f,%.1f) = tile %d,%d", tostring(best.oid), tostring(best.count), best.x, best.y, px, py))
+
+local w = bot:getWorld()
+local function standable(x, y)
+  local t, below = w:getTile(x, y), w:getTile(x, y + 1)
+  return x >= 0 and t and t.fg == 0 and below and below.fg ~= 0
+end
+
+local offsets = { 1, -1, 2, -2, 3, -3, 4, -4 }
+local done = false
+for _, dx in ipairs(offsets) do
+  local sx = px + dx
+  if standable(sx, py) then
+    bot:findPath(sx, py)
+    listenEvents(1)
+    local m = getLocal()
+    local dist = math.sqrt((best.x - m.posx) ^ 2 + (best.y - m.posy) ^ 2)
+    print(string.format("--- standing at tile %d,%d (bot px %.0f,%.0f), distance to the object %.0f px", sx, py, m.posx, m.posy, dist))
+    local before = held()
+    bot:collectObject(best.oid, 6)
+    listenEvents(2.5)
+    local after = held()
+    print("packs held " .. before .. " -> " .. after .. (after > before and "   => PICKUP WORKS from here" or "   => nothing"))
+    if after > before then done = true break end
+  else
+    print("tile " .. sx .. "," .. py .. " is not standable, skipped")
+  end
+end
+if not done then print("No distance worked. The packs cannot be picked up from the tile next to them either.") end
+print("probe 4 finished")

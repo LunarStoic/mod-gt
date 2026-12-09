@@ -1,0 +1,80 @@
+-- PROBE 2 (not a worker): does Mori's pickup work for an object the bot has just DROPPED itself?
+-- Drops ONE seed (never a lock, never anything wearable, never the pack) on the bot's tile and then asks for it back.
+--   works  -> pickup in general is fine; the problem is specific to the old objects/packs of this world
+--   fails  -> Mori's pickup request itself is not accepted by the server any more
+-- Run it with the bot standing in the world where pickup fails. Send the whole output back.
+local bot = getBot()
+bot:setAutoCollect(false)
+
+local LOCKS = { [242] = true, [1796] = true, [7188] = true, [11550] = true }
+local PACK_ID = 5706
+
+-- a seed with at least 2 pieces (so one can be dropped and the stack stays)
+local pick
+for _, it in ipairs(getInventory():getItems()) do
+  local info = getInfo(it.id)
+  local nm = info and info.name or ""
+  if not LOCKS[it.id] and it.id ~= PACK_ID and not it.isActive and it.count >= 2 and nm:lower():match("seed$")
+     and (info.clothing_type or 0) == 0 and info.action_type ~= 20 then
+    pick = it
+    break
+  end
+end
+if not pick then print("No seed with 2+ pieces in the backpack to use for the test.") return end
+local name = (getInfo(pick.id) or {}).name or tostring(pick.id)
+local before = getInventory():findItem(pick.id)
+print("using " .. name .. " (id " .. pick.id .. "), holding " .. before)
+
+-- The pile tile is crowded ("find an emptier spot!"), so first walk to a tile with NO objects, an empty tile to stand on and solid ground under it.
+local function tileOf(o) return math.floor(o.x / 32), math.floor((o.y + 8) / 32) end
+local taken = {}
+for _, o in ipairs(getObjects()) do
+  local tx, ty = tileOf(o)
+  taken[tx .. "," .. ty] = true
+end
+local w = bot:getWorld()
+local bx, by = math.floor(getLocal().posx / 32), math.floor(getLocal().posy / 32)
+local target
+for r = 1, 12 do
+  for _, dx in ipairs({ -r, r }) do
+    local x, y = bx + dx, by
+    local t, below = w:getTile(x, y), w:getTile(x, y + 1)
+    if x >= 0 and t and t.fg == 0 and below and below.fg ~= 0 and not taken[x .. "," .. y] then target = { x, y } break end
+  end
+  if target then break end
+end
+if target then
+  print("walking to the empty tile " .. target[1] .. "," .. target[2])
+  bot:findPath(target[1], target[2])
+  listenEvents(1)
+else
+  print("no empty tile found within 12 tiles on this row, testing on the current tile")
+end
+
+local me = getLocal()
+print(string.format("bot px %.1f,%.1f (tile %d,%d)", me.posx, me.posy, math.floor(me.posx / 32), math.floor(me.posy / 32)))
+
+bot:drop(pick.id, 1)
+listenEvents(2)
+local afterDrop = getInventory():findItem(pick.id)
+print("after drop: held " .. before .. " -> " .. afterDrop)
+if afterDrop >= before then print("The drop did not happen (server refused it), cannot test pickup here.") return end
+
+-- the newest object of that kind near the bot
+local best, bestD
+for _, o in ipairs(getObjects()) do
+  if o.id == pick.id then
+    local dx, dy = o.x - me.posx, o.y - me.posy
+    local d = dx * dx + dy * dy
+    if d < 128 * 128 and (not best or o.oid > best.oid) then best, bestD = o, d end
+  end
+end
+if not best then print("Mori did not list the dropped object (no object of that kind near the bot).") return end
+print(string.format("dropped object: uid %s count %s px (%.1f,%.1f), distance %.1f px",
+  tostring(best.oid), tostring(best.count), best.x, best.y, math.sqrt(bestD)))
+
+bot:collectObject(best.oid, 3)
+listenEvents(3)
+local afterPick = getInventory():findItem(pick.id)
+print("after pickup: held " .. afterDrop .. " -> " .. afterPick .. (afterPick > afterDrop and "   => PICKUP WORKS for fresh drops" or "   => pickup did NOT work for the fresh drop either"))
+print("probe 2 finished")

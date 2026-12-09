@@ -1,0 +1,97 @@
+-- PROBE (not a worker): tests WHY pickup of dropped items gets no answer from the server.
+-- Stand the bot ON a pile of packs first (e.g. run open_ssp until "Standing on the pile", then stop it, or walk the bot there),
+-- then run this. It never opens, drops or trashes anything. Send the whole output back.
+--
+-- What it does: prints the nearest objects (id, count, flags, pixel position, uid) and the bot's own position, then sends the
+-- pickup request in 3 variants, each followed by a 3 s listen window in which EVERY packet the server sends is printed.
+--   A = Mori's normal collectObject
+--   B = raw ItemActivateObjectRequest (type 11) with the bot's own net id filled in
+--   C = raw request where the packet position is the BOT's position instead of the object's
+local PACK_ID = 5706
+
+local bot = getBot()
+bot:setAutoCollect(false)
+
+addEvent(Event.gameupdate, function(pkt)
+  print(string.format("  [rx] type=%s netid=%s int_data=%s vec=(%.0f,%.0f) count1=%s count2=%s object_type=%s",
+    tostring(pkt.type), tostring(pkt.netid), tostring(pkt.int_data), pkt.vec_x or 0, pkt.vec_y or 0,
+    tostring(pkt.count1), tostring(pkt.count2), tostring(pkt.object_type)))
+end)
+addEvent(Event.variantlist, function(vl)
+  local ok, s = pcall(function() return vl:print() end)
+  print("  [variant] " .. tostring(ok and s or "?"))
+end)
+
+local me = getLocal()
+print(string.format("bot netid %s, user %s, pos px %.1f,%.1f (tile %d,%d), status %s",
+  tostring(me.netid), tostring(me.userid or "?"), me.posx, me.posy, math.floor(me.posx / 32), math.floor(me.posy / 32), tostring(bot.status)))
+
+local best, bestD = nil, nil
+for _, o in ipairs(getObjects()) do
+  if o.id == PACK_ID then
+    local dx, dy = o.x - me.posx, o.y - me.posy
+    local d = dx * dx + dy * dy
+    if not bestD or d < bestD then best, bestD = o, d end
+  end
+end
+if not best then print("No pack object found in this world.") return end
+print(string.format("nearest pack object: uid %s count %s flags %s px (%.1f,%.1f) distance %.1f px",
+  tostring(best.oid), tostring(best.count), tostring(best.flags), best.x, best.y, math.sqrt(bestD)))
+
+local function held() return getInventory():findItem(PACK_ID) end
+local function window(label)
+  local before = held()
+  listenEvents(3)
+  print(label .. ": packs held " .. before .. " -> " .. held())
+end
+
+print("--- A: bot:collectObject")
+bot:collectObject(best.oid, 3)
+window("A")
+
+print("--- B: raw request, own net id set")
+local p = GameUpdatePacket.new()
+p.type = 11
+p.netid = me.netid
+p.int_data = best.oid
+p.vec_x = best.x
+p.vec_y = best.y
+bot:sendRaw(p)
+window("B")
+
+print("--- C: raw request, position = the bot's position")
+local q = GameUpdatePacket.new()
+q.type = 11
+q.int_data = best.oid
+q.vec_x = me.posx
+q.vec_y = me.posy
+bot:sendRaw(q)
+window("C")
+
+-- D: the nearest object of ANY OTHER kind in this world (is it only the packs, or every pickup?)
+print("--- D: nearest object that is NOT the pack")
+local other, otherD = nil, nil
+local kinds = {}
+for _, o in ipairs(getObjects()) do
+  if o.id ~= PACK_ID then
+    kinds[o.id] = (kinds[o.id] or 0) + 1
+    local dx, dy = o.x - me.posx, o.y - me.posy
+    local d = dx * dx + dy * dy
+    if not otherD or d < otherD then other, otherD = o, d end
+  end
+end
+local list = {}
+for id, n in pairs(kinds) do list[#list + 1] = ((getInfo(id) or {}).name or tostring(id)) .. " x" .. n .. " object(s)" end
+print("other kinds lying in this world: " .. (#list > 0 and table.concat(list, ", ") or "none"))
+if other then
+  local id = other.id
+  local nm = (getInfo(id) or {}).name or tostring(id)
+  print(string.format("trying %s (id %s): uid %s count %s px (%.1f,%.1f), distance %.1f px (walk next to it first if this is far, > 150 px)",
+    nm, tostring(id), tostring(other.oid), tostring(other.count), other.x, other.y, math.sqrt(otherD)))
+  local have = getInventory():findItem(id)
+  bot:collectObject(other.oid, 5)
+  listenEvents(3)
+  print("D: " .. nm .. " held " .. have .. " -> " .. getInventory():findItem(id))
+end
+
+print("probe finished")

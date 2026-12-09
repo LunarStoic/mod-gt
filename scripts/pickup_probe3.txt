@@ -1,0 +1,98 @@
+-- PROBE 3 (not a worker): WHY does pickup of the 200-pack objects fail while pickup of a fresh 1-seed drop works?
+-- Two tests on an EMPTY tile of the world the bot stands in:
+--   T1 BIG STACK : drops a big part (up to 100) of the LARGEST seed stack as ONE object and asks for it back.
+--                  The seed stays in the backpack (1 piece is kept), so no new slot is needed. Fails => the amount inside the object is the problem.
+--   T2 NEW SLOT  : drops a seed stack that is SMALL (the smallest one) completely, so the item is gone from the backpack,
+--                  and asks for it back. Fails => picking up an item that is not in the backpack yet is the problem.
+-- It only uses plain seeds (name ends with "Seed"), never a lock, never anything worn or wearable, never the pack, and never trash().
+-- If a pickup fails the dropped seeds stay on the ground of this world (pick them up by hand with the normal game).
+-- Send the whole output back.
+local bot = getBot()
+bot:setAutoCollect(false)
+
+local LOCKS = { [242] = true, [1796] = true, [7188] = true, [11550] = true }
+local PACK_ID = 5706
+local BIG_MAX = 100
+
+local function isPlainSeed(it)
+  local info = getInfo(it.id)
+  local nm = info and info.name or ""
+  return not LOCKS[it.id] and it.id ~= PACK_ID and not it.isActive and nm:lower():match("seed$")
+     and (info.clothing_type or 0) == 0 and info.action_type ~= 20
+end
+
+local bigIt, smallIt
+for _, it in ipairs(getInventory():getItems()) do
+  if isPlainSeed(it) then
+    if it.count >= 10 and (not bigIt or it.count > bigIt.count) then bigIt = it end
+    if it.count >= 1 and (not smallIt or it.count < smallIt.count) then smallIt = it end
+  end
+end
+if not bigIt or not smallIt or bigIt.id == smallIt.id then
+  print("Need two different plain seeds in the backpack: one with 10+ pieces and one other (any amount). Not found, nothing was dropped.")
+  return
+end
+local function nameOf(id) return (getInfo(id) or {}).name or tostring(id) end
+print(string.format("T1 uses %s (holding %d), T2 uses %s (holding %d)", nameOf(bigIt.id), bigIt.count, nameOf(smallIt.id), smallIt.count))
+
+-- walk to a tile that has no objects, empty air and solid ground below
+local function tileOf(o) return math.floor(o.x / 32), math.floor((o.y + 8) / 32) end
+local taken = {}
+for _, o in ipairs(getObjects()) do
+  local tx, ty = tileOf(o)
+  taken[tx .. "," .. ty] = true
+end
+local w = bot:getWorld()
+local bx, by = math.floor(getLocal().posx / 32), math.floor(getLocal().posy / 32)
+local target
+for r = 1, 12 do
+  for _, dx in ipairs({ -r, r }) do
+    local x, y = bx + dx, by
+    local t, below = w:getTile(x, y), w:getTile(x, y + 1)
+    if x >= 0 and t and t.fg == 0 and below and below.fg ~= 0 and not taken[x .. "," .. y] then target = { x, y } break end
+  end
+  if target then break end
+end
+if target then
+  print("walking to the empty tile " .. target[1] .. "," .. target[2])
+  bot:findPath(target[1], target[2])
+  listenEvents(1)
+else
+  print("no empty tile found, testing on the current tile")
+end
+
+local me = getLocal()
+print(string.format("bot px %.1f,%.1f (tile %d,%d)", me.posx, me.posy, math.floor(me.posx / 32), math.floor(me.posy / 32)))
+
+local function held(id) return getInventory():findItem(id) end
+
+-- drops `count` of `id`, finds the newest object of that kind near the bot, asks for it and reports
+local function test(label, id, count)
+  print("--- " .. label .. ": drop " .. count .. " x " .. nameOf(id))
+  local before = held(id)
+  bot:drop(id, count)
+  listenEvents(2)
+  local afterDrop = held(id)
+  print("after drop: held " .. before .. " -> " .. afterDrop)
+  if afterDrop >= before then print(label .. ": the drop was refused, cannot test.") return end
+  local me2 = getLocal()
+  local best, bestD
+  for _, o in ipairs(getObjects()) do
+    if o.id == id then
+      local dx, dy = o.x - me2.posx, o.y - me2.posy
+      local d = dx * dx + dy * dy
+      if d < 128 * 128 and (not best or o.oid > best.oid) then best, bestD = o, d end
+    end
+  end
+  if not best then print(label .. ": Mori does not list the dropped object.") return end
+  print(string.format("object: uid %s count %s px (%.1f,%.1f), distance %.1f px; item %s the backpack",
+    tostring(best.oid), tostring(best.count), best.x, best.y, math.sqrt(bestD), afterDrop > 0 and "is still in" or "is NOT in"))
+  bot:collectObject(best.oid, 3)
+  listenEvents(3)
+  local afterPick = held(id)
+  print(label .. ": held " .. afterDrop .. " -> " .. afterPick .. (afterPick > afterDrop and "   => PICKUP WORKS" or "   => PICKUP FAILED"))
+end
+
+test("T1 big stack", bigIt.id, math.min(bigIt.count - 1, BIG_MAX))
+test("T2 new slot", smallIt.id, held(smallIt.id))
+print("probe 3 finished")

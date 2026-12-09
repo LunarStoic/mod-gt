@@ -238,6 +238,25 @@ pub struct Bot {
     last_ping: u32,
 }
 
+/// Pickup request as the real client (5.62) sends it, taken from a packet capture:
+/// `value` = object uid, the vector = the PLAYER's position, `int_x` = player x + 742.
+/// The old layout (vector = object position, int_x = 0) is ignored by the server for objects
+/// loaded with the world (verified with a test script: the new layout picked up a pile of 188 packs).
+/// The meaning of 742 is not known; it was the same in two separate sessions in the same world.
+const PICKUP_INT_X_OFFSET: i32 = 742;
+
+fn pickup_request(uid: u32, pos_x: f32, pos_y: f32) -> GameUpdatePacket {
+    GameUpdatePacket {
+        packet_type: GamePacketType::ItemActivateObjectRequest,
+        vector_x: pos_x,
+        vector_y: pos_y,
+        value: uid,
+        int_x: pos_x as i32 + PICKUP_INT_X_OFFSET,
+        int_y: 0,
+        ..Default::default()
+    }
+}
+
 fn sorted_blacklist_vec(set: &HashSet<u16>) -> Vec<u16> {
     let mut v: Vec<u16> = set.iter().copied().collect();
     v.sort_unstable();
@@ -2614,13 +2633,8 @@ Auto-reconnect is now OFF. Approve the verification email, then press Reconnect.
                 };
 
                 if can_collect {
-                    let pkt = GameUpdatePacket {
-                        packet_type: GamePacketType::ItemActivateObjectRequest,
-                        vector_x: *fx,
-                        vector_y: *fy,
-                        value: *uid,
-                        ..Default::default()
-                    };
+                    let _ = (fx, fy);
+                    let pkt = pickup_request(*uid, self.pos_x, self.pos_y);
 
                     self.send_game_packet(&pkt, true);
                     self.sleep_ms(delay);
@@ -3248,13 +3262,7 @@ Auto-reconnect is now OFF. Approve the verification email, then press Reconnect.
             let dy = self.pos_y - obj.y;
             let range_px = range_tiles * 32.0;
             if dx * dx + dy * dy <= range_px * range_px {
-                let pkt = GameUpdatePacket {
-                    packet_type: GamePacketType::ItemActivateObjectRequest,
-                    vector_x: obj.x,
-                    vector_y: obj.y,
-                    value: obj.uid,
-                    ..Default::default()
-                };
+                let pkt = pickup_request(obj.uid, self.pos_x, self.pos_y);
                 self.send_game_packet(&pkt, true);
             }
         }
